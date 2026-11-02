@@ -1,8 +1,6 @@
 // inicfg.nv — an INI document as a `config-core-nv` value, so that
 // `config-nv`'s ini adapter is one call.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHY THIS MODULE IS HERE AND NOT IN `config-nv`.  That package's
 // existing adapters — TOML, YAML, JSON — live there because it already
 // depends on the two parsers and putting them in `config-core-nv` would
@@ -42,8 +40,202 @@
 
 use cfgvalue
 use inidoc
+use inidoc.{ IniDocument, IniEntry, IniSection }
 use inierror
 use iniinterp
+
+// ── The internals ────────────────────────────────────────────────────
+
+// A fresh pair list.
+fn no_pairs() -> [cfgvalue.ConfigPair]
+    let none: [cfgvalue.ConfigPair] = []
+    none
+
+// A fresh value list.
+fn no_values() -> [cfgvalue.ConfigValue]
+    let none: [cfgvalue.ConfigValue] = []
+    none
+
+// A fresh text list.
+fn no_texts() -> [Str]
+    let none: [Str] = []
+    none
+
+// The first fault of a list, or `None`.  `iniinterp.check` answers
+// every one in the document; a conversion stops at the first.
+fn first_fault(bad: [inierror.IniFault]) -> ?inierror.IniFault
+    for f in bad
+        return Some(f)
+    None
+
+// Whether a key is already declared in a list of entries.
+fn declares(entries: [IniEntry], key: Str) -> Bool
+    for e in entries
+        if e.key == key
+            return true
+    false
+
+// The sections that go into the tree, with the fallback resolved the
+// way the policy asks for.
+//
+// `AsSection`, and a document that names no fallback, both take the
+// sections as they stand.  `Flattened` appends the fallback's keys to
+// every other section — after that section's own, so an inherited key
+// never displaces a declared one.  `Dropped` leaves the fallback out.
+//
+// The fallback is still LOOKED UP through in every case: a reference in
+// a section still resolves against `[DEFAULT]` under `Dropped`, because
+// that is configparser's rule and this policy is about the tree, not
+// about what a `%(name)s` means.
+fn tree_sections(doc: IniDocument, policy: IniDefaults) -> [IniSection]
+    if policy == IniDefaultsAsSection or doc.default_section == ""
+        return doc.sections[:]
+    match inidoc.section(doc, doc.default_section)
+        None           => doc.sections[:]
+        Some(fallback) =>
+            var out: [IniSection] = []
+            for s in doc.sections
+                if s.name == doc.default_section
+                    continue
+                if policy == IniDefaultsDropped
+                    list.push(out, s)
+                    continue
+                var entries: [IniEntry] = list.clone(s.entries)
+                for e in fallback.entries
+                    if not declares(s.entries, e.key)
+                        list.push(entries, e)
+                list.push(out, IniSection { name: s.name, entries: entries,
+                                            comments_above: s.comments_above,
+                                            comment_after: s.comment_after,
+                                            line: s.line })
+            out
+
+// One value as text: a null is the empty value INI can write and the
+// only thing `infer_scalar` reads back as anything like it.
+fn value_text(v: cfgvalue.ConfigValue) -> Str
+    if cfgvalue.is_null(v)
+        return ""
+    cfgvalue.scalar_text(v) ?? ""
+
+// A scalar as a `CfgStr` or as `infer_scalar` reads it.  The second is
+// config-core-nv's rule and not a second one of ours.
+fn value_of(text: Str, typed: Bool) -> cfgvalue.ConfigValue
+    if typed
+        return cfgvalue.infer_scalar(text)
+    cfgvalue.str_value(text)
+
+// The pairs of one section: each key once, in the order it first
+// appeared, and a key that occurred several times as a list — which is
+// the one INI construct that really is one.
+//
+// `section` is the name references resolve in, which for a flattened
+// key is the section it was copied INTO and not the one it was written
+// in.
+fn section_pairs(doc: IniDocument, section: Str, entries: [IniEntry],
+                 style: iniinterp.IniInterpolation,
+                 typed: Bool) -> Result<[cfgvalue.ConfigPair], inierror.IniFault>
+    var out: [cfgvalue.ConfigPair] = no_pairs()
+    var done: [Str] = no_texts()
+    for e in entries
+        if list.contains(done, e.key)
+            continue
+        list.push(done, e.key)
+        var vals: [cfgvalue.ConfigValue] = no_values()
+        for f in entries
+            if f.key == e.key
+                match iniinterp.expand(doc, section, f.raw, style)
+                    Err(fault) =>
+                        return Err(fault)
+                    Ok(text)   => list.push(vals, value_of(text, typed))
+        let v = if list.len(vals) == 1
+            list.get(vals, 0, cfgvalue.null_value())
+        else
+            cfgvalue.list_of(vals)
+        list.push(out, cfgvalue.pair(e.key, v))
+    Ok(out)
+
+// One entry built rather than read: no comment, no recorded delimiter
+// and no line, which is what `iniwrite` writes in the style's spelling.
+fn new_entry(key: Str, raw: Str) -> IniEntry
+    IniEntry { key: key, raw: raw, comments_above: no_texts(),
+               comment_after: None, delimiter: 0, line: 0 }
+
+// One key's value appended as entries: a list becomes the repeated key
+// it stands for, and a scalar one entry.
+fn push_entry(var entries: [IniEntry], key: Str, v: cfgvalue.ConfigValue)
+    match v
+        CfgList(items) =>
+            for item in items
+                list.push(entries, new_entry(key, value_text(item)))
+        _              => list.push(entries, new_entry(key, value_text(v)))
+
+// One section of the tree as a section of the document.
+//
+// `cfgvalue.field` is handed a key `cfgvalue.keys_of` just named, so
+// its default is never the answer; it is given as a value rather than
+// as a branch, which is what `list.get` and its neighbours do here too.
+fn section_from(name: Str, v: cfgvalue.ConfigValue) -> IniSection
+    var entries: [IniEntry] = []
+    for k in cfgvalue.keys_of(v)
+        push_entry(var entries, k, cfgvalue.field(v, k) ?? cfgvalue.null_value())
+    IniSection { name: name, entries: entries, comments_above: no_texts(),
+                 comment_after: None, line: 0 }
+
+// Why one key's value has no INI spelling, or `None`.
+fn cell_fault(v: cfgvalue.ConfigValue) -> ?inierror.IniFault
+    if cfgvalue.is_table(v)
+        return Some(inierror.fault(IniTreeTooDeep, 0, 1))
+    match v
+        CfgList(items) =>
+            for item in items
+                if cfgvalue.is_table(item) or cfgvalue.kind_of(item) == KindList
+                    return Some(inierror.fault(IniListHoldsCompound, 0, 1))
+            None
+        _              => None
+
+// Why a section has no spelling: it is a table of scalars, and a
+// repeated key a list of them.
+fn section_fault(v: cfgvalue.ConfigValue) -> ?inierror.IniFault
+    if not cfgvalue.is_table(v)
+        return Some(inierror.fault(IniScalarAtRoot, 0, 1))
+    for name in cfgvalue.keys_of(v)
+        let bad = cell_fault(cfgvalue.field(v, name) ?? cfgvalue.null_value())
+        if bad != None
+            return bad
+    None
+
+// Why a tree has no INI spelling, or `None`.  The three refusals are
+// named: a value where a section belongs is a scalar at the root, a
+// table where a value belongs is a tree deeper than an INI file can
+// write, and a list holding anything but scalars is a list INI cannot
+// spell as a repeated key.
+fn tree_fault(v: cfgvalue.ConfigValue) -> ?inierror.IniFault
+    if not cfgvalue.is_table(v)
+        return Some(inierror.fault(IniScalarAtRoot, 0, 1))
+    for name in cfgvalue.keys_of(v)
+        let bad = section_fault(cfgvalue.field(v, name) ?? cfgvalue.null_value())
+        if bad != None
+            return bad
+    None
+
+// The tree, with `typed` choosing how a scalar is read.
+fn build(doc: IniDocument, style: iniinterp.IniInterpolation, policy: IniDefaults,
+         typed: Bool) -> Result<cfgvalue.ConfigValue, inierror.IniFault>
+    match first_fault(iniinterp.check(doc, style))
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    var pairs: [cfgvalue.ConfigPair] = no_pairs()
+    for s in tree_sections(doc, policy)
+        match section_pairs(doc, s.name, s.entries, style, typed)
+            // cov: skip — `iniinterp.check` above walks these same
+            // entries with this same style, so a value it passed
+            // cannot fail here; the arm is what a `Result` needs, not
+            // a case the tree can reach.
+            Err(f)   =>
+                return Err(f)
+            Ok(more) => list.push(pairs, cfgvalue.pair(s.name, cfgvalue.table(more)))
+    Ok(cfgvalue.table(pairs))
 
 // How deep a tree an INI document can be: sections, then keys.
 //
@@ -84,7 +276,10 @@ pub enum IniDefaults
 //     println(inicfg.defaults_name(IniDefaultsFlattened))
 // ```
 pub fn defaults_name(policy: IniDefaults) -> Str []
-    todo("ini-nv.inicfg.defaults_name")
+    match policy
+        IniDefaultsAsSection => "as-section"
+        IniDefaultsFlattened => "flattened"
+        IniDefaultsDropped   => "dropped"
 
 // The document as a `config-core-nv` tree, every value a string.
 //
@@ -114,7 +309,7 @@ pub fn defaults_name(policy: IniDefaults) -> Str []
 // ```
 pub fn to_config(doc: inidoc.IniDocument, style: iniinterp.IniInterpolation,
                  policy: IniDefaults) -> Result<cfgvalue.ConfigValue, inierror.IniFault> []
-    todo("ini-nv.inicfg.to_config")
+    build(doc, style, policy, false)
 
 // The same tree, with each scalar read as a type.
 //
@@ -141,7 +336,7 @@ pub fn to_config(doc: inidoc.IniDocument, style: iniinterp.IniInterpolation,
 // ```
 pub fn to_config_typed(doc: inidoc.IniDocument, style: iniinterp.IniInterpolation,
                        policy: IniDefaults) -> Result<cfgvalue.ConfigValue, inierror.IniFault> []
-    todo("ini-nv.inicfg.to_config_typed")
+    build(doc, style, policy, true)
 
 // One section as a table, for a caller that wants a single section
 // merged rather than the whole file.
@@ -163,7 +358,14 @@ pub fn to_config_typed(doc: inidoc.IniDocument, style: iniinterp.IniInterpolatio
 // ```
 pub fn section_to_config(doc: inidoc.IniDocument, section: Str,
                          style: iniinterp.IniInterpolation) -> Result<cfgvalue.ConfigValue, inierror.IniFault> []
-    todo("ini-nv.inicfg.section_to_config")
+    match inidoc.section(doc, section)
+        None    => Ok(cfgvalue.empty_table())
+        Some(s) =>
+            // This section and nothing else, so that a fault in a
+            // section nobody asked for is not this caller's problem.
+            match section_pairs(doc, s.name, s.entries, style, false)
+                Err(f)    => Err(f)
+                Ok(pairs) => Ok(cfgvalue.table(pairs))
 
 // A tree back out as a document, or the reason it has no INI spelling.
 //
@@ -191,7 +393,15 @@ pub fn section_to_config(doc: inidoc.IniDocument, section: Str,
 //         Err(_) => println("no ini spelling for that tree")
 // ```
 pub fn from_config(v: cfgvalue.ConfigValue) -> Result<inidoc.IniDocument, inierror.IniFault> []
-    todo("ini-nv.inicfg.from_config")
+    match tree_fault(v)
+        Some(f) =>
+            return Err(f)
+        None    => ()
+    var sections: [IniSection] = []
+    for name in cfgvalue.keys_of(v)
+        list.push(sections, section_from(name, cfgvalue.field(v, name) ?? cfgvalue.null_value()))
+    Ok(IniDocument { sections: sections, trailing_comments: no_texts(),
+                     default_section: inidoc.DEFAULT_SECTION })
 
 // Whether a tree has an INI spelling, without building the document.
 //
@@ -206,4 +416,4 @@ pub fn from_config(v: cfgvalue.ConfigValue) -> Result<inidoc.IniDocument, inierr
 //     println("${ok}")
 // ```
 pub fn is_writable(v: cfgvalue.ConfigValue) -> Bool []
-    todo("ini-nv.inicfg.is_writable")
+    tree_fault(v) == None

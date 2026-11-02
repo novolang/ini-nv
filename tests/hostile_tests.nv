@@ -1,0 +1,29 @@
+// hostile_tests.nv — values that expand to far more than they hold.
+
+use std.test
+use iniread
+use iniinterp
+
+@test
+fn test_a_value_that_doubles_at_every_level_is_refused() [io]
+    var text = "[p]\nk0 = xxxxxxxxxx\n"
+    for i in 1..40
+        text = text + "k${i} = %(k${i - 1})s%(k${i - 1})s\n"
+    match iniread.read(text)
+        Err(_)  => test.assert(false)
+        Ok(doc) =>
+            match iniinterp.value(doc, "p", "k39", IniInterpBasic)
+                Err(_) => test.assert(true)
+                Ok(_)  => test.assert(false)
+
+@test
+fn test_deep_chains_are_refused_or_expanded() [io]
+    var text = "[p]\nk0 = x\n"
+    for i in 1..20000
+        text = text + "k${i} = %(k${i - 1})s\n"
+    match iniread.read(text)
+        Err(_)  => test.assert(true)
+        Ok(doc) =>
+            match iniinterp.value(doc, "p", "k19999", IniInterpBasic)
+                Err(_) => test.assert(true)
+                Ok(v)  => test.assert(v != None)

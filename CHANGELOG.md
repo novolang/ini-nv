@@ -4,6 +4,138 @@ Every published version, newest first. This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.1.0 — 2026-10-11
+
+The first implementation of the interface published as 0.0.1.  Every
+body is written, `novo test tests` runs thirty-three cases across the
+three suites, and every example in the public documentation compiles.
+
+The claims the implementation is built around are the ones 0.0.1's
+entry named, and the test suite is written against them rather than
+against the code: `iniread.parse` then `iniwrite.round_trip` is the
+identity on a file nobody changed, byte for byte, and a malformed file
+is refused with the line it failed on.  The identity is what makes a
+tool that changes one value hand a person a one-line diff; it holds
+only because the document keeps each entry's own delimiter, each
+comment's own prefix and the blank lines the file had, and because a
+value keeps its trailing whitespace when the dialect says
+`trim_values = false`.
+
+### Added
+
+- `iniread` — the dialect as a value (`defaults()`, `configparser()`,
+  `rust_ini()`), the parser that applies it, and `classify`, which
+  answers what one line is without needing the line above it, for a
+  caller writing a reader this package does not have.
+- `inidoc` — the document, the lookup that falls back through
+  `default_section` the way configparser does, and the edits: `set`,
+  `remove`, `add_section`, `rename_section`, `overlay`, `get_all`.
+- `iniinterp` — `%(name)s` and `${section:name}` as a step of their
+  own, `references` and `has_references` for a caller asking what a
+  file depends on, `escape` for text that must survive expansion,
+  `expand_document` for a program that will never write the file back,
+  and `check` for every dangling reference in one pass.  A cycle is
+  `IniInterpolationCycle` at the line of the value that closed the
+  loop, which is where the person who typed it will look.
+- `iniwrite` — `round_trip` (exact), `render` with an `IniStyle`
+  (imposing), `render_into` into a caller's buffer, `render_section`,
+  `rendered_len` and `check`.  `check` is separate from `render`
+  because the answer is almost always `None` and a `Result` on the
+  ordinary path would put a match in front of every write.
+- `inicfg` — the conversion in both directions.  `to_config` and
+  `section_to_config` take a duplicate policy and a defaults policy as
+  arguments; `from_config` refuses a tree with no INI spelling by
+  name; `defaults_name` and `is_writable` answer the two questions a
+  caller asks before it calls either.
+- `tests/ini_edge_tests.nv` — seventeen cases the API suites do not
+  reach: the line number and fault of a malformed file, the byte
+  identity of a value with a trailing space, every refusal of
+  `iniwrite.check`, the rendering styles, both conversion directions'
+  fault names, the edges of interpolation, and the parser and document
+  edges the dialect knobs open — a header that re-opens a section
+  already handed to the document, CRLF, a `trim_values = false`
+  continuation.  The API-level suites are `tests/iniread_tests.nv` and
+  `tests/inicfg_tests.nv`.
+- Three assertions inside `ini_edge_tests.nv` that a mutation battery
+  measured as missing, each one a claim every other fixture in the
+  package happened to satisfy for the wrong reason:
+  - `IniDupFirstWins` read back through `get_all` and `round_trip`,
+    because `get` answers the first value whether or not the later one
+    was dropped, so the dropping had no oracle.
+  - The line a cycle is reported at, because the depth limit answers
+    the same KIND for a loop the chain check never sees, so a fault
+    that had lost "at the value that closed the loop" passed every
+    assertion that checked the kind alone.
+  - A document holding TWO dangling references, because every other
+    document in the three suites holds at most one, so a `check` that
+    stopped at the first answered the same length everywhere else.
+
+### Changed
+
+- `IniFaultKind` has five more variants, because the interface
+  declared five refusals and had no fault to answer them with.  A
+  match over the enum needs the new arms.
+  - `IniTreeTooDeep` — a tree nested deeper than `inicfg.CONFIG_DEPTH`
+    handed back to `from_config`.  INI has no nesting.
+  - `IniListHoldsCompound` — a list holding a table or a list, in the
+    same call.  A repeated key in an INI file holds scalars.
+  - `IniScalarAtRoot` — a scalar where a table of sections belongs.
+    Every value in an INI file is inside a section.
+  - `IniKeyNotWritable` and `IniValueNotWritable` — a key or a value
+    `iniwrite.check` cannot spell under the dialect, each carrying the
+    entry's line so a caller can point at it.
+- With `trim_values = false`, a value's surrounding whitespace is now
+  part of the value.  The parser trimmed the whole line before
+  splitting it, so a value's trailing space was lost and `parse` then
+  `round_trip` was not the identity on a file that had one — the
+  claim the writing half is built on.  Found by the edge suite's
+  trailing-space case and fixed in `iniread.parse`.
+- Nine `x == false` assertions in the two API suites were written as
+  `not x`, which is what `novo.lint`'s `redundant-bool` rule asks for
+  and what cannot change a predicate.  They predate this release; the
+  rewrite is this release's, and the edge suite's own comparisons were
+  written the same way from the start.  No assertion changed its
+  subject.
+
+### Known
+
+Measured while landing, and each one is a thing the format or the
+dialect cannot express rather than a defect left in:
+
+- `rust_ini()` names no fallback section, because rust-ini has none: a
+  file with a `[DEFAULT]` section is read as a file that has a section
+  called `DEFAULT`, and its keys are reached only under that name.
+  `defaults()` and `configparser()` name one, because configparser's
+  `DEFAULT` is a fallback every section inherits.
+- Rendering normalizes spelling: the whitespace around a delimiter a
+  caller built, the line ending, and the prefix of a comment that did
+  not arrive with one.  `round_trip` reproduces all three for a file
+  that was read.
+- Under `trim_values` a value's edge whitespace is dropped, so a value
+  with a significant trailing space has no spelling in that dialect —
+  `iniwrite.check` refuses to write one rather than writing a value
+  that reads back different.
+- A value holding a newline is written as a four-space continuation
+  and reads back with the indentation the reader strips only when
+  `trim_values` is on.
+- A document whose text did not end in a newline gains one, and a line
+  holding nothing but whitespace becomes an empty line: a line's
+  whitespace is not recorded.
+- Text after a section header that is neither whitespace nor a comment
+  is dropped: `[web] junk` parses, with the section's `comment_after`
+  empty, and `round_trip` writes the header back without it.  INI has
+  no place to keep it, and refusing the file would reject headers
+  configparser accepts — it reads `[a] junk` and discards the tail the
+  same way, measured against its own parser while landing this.
+- `inicfg.to_config` checks interpolation over the whole document,
+  including sections a `Dropped` or `Flattened` defaults policy
+  excludes, so a dangling reference in a section the caller asked not
+  to convert is still a fault.  The alternative — a policy that hides
+  a fault the file has — is worse.
+- `inicfg.section_to_config` reads its faults from `iniinterp.expand`,
+  which by its own contract reports text that is not in the document
+  and so carries no line.  A fault from that call has line `0`.
+
 ## 0.0.4 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A

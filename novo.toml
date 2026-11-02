@@ -1,15 +1,10 @@
 [package]
 name        = "ini-nv"
-version     = "0.0.4"
-description = "The configparser and rust-ini dialects of INI, with the differences between them as a value the caller picks: sections, both delimiters, both comment characters, line continuations, four duplicate-key policies, configparser's two interpolation spellings as a step of their own, a writer that puts the comments and the order back, and one call that turns a document into a config-core-nv tree.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "The configparser and rust-ini dialects of INI, with the differences between them as a value the caller picks: sections, both delimiters, both comment characters, line continuations, four duplicate-key policies, configparser's two interpolation spellings as a step of their own, a writer that puts the comments and the order back, and one call that turns a document into a config-core-nv tree."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`: a line scan over text the caller already holds, a document of
 # strings, and a renderer that answers a string or appends to the
@@ -23,7 +18,7 @@ category    = "data"
 tags        = ["ini", "configparser", "rust-ini", "config", "cfg", "round-trip", "interpolation", "sans-io"]
 repository  = "https://github.com/novolang/ini-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -45,8 +40,6 @@ novo        = ">= 0.8.9"
 #
 # Under the caret rule a `0.0.x` version has no compatible neighbours:
 # `^0.0.1` means exactly 0.0.1, and a republished config-core-nv needs
-# this line edited.  It is ITSELF an interface today — every body a
-# `todo()` — so a program assembling this closure builds and panics on
-# the first call, which is the interfaces-first milestone working as
-# designed.
-config-core-nv = "^0.1.0"
+# this line edited.  0.1.0 is the first release with bodies, which is
+# why the floor moved to it.
+config-core-nv = "^0.1.1"

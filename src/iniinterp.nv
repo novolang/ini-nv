@@ -1,8 +1,6 @@
 // iniinterp.nv — `%(name)s` and `${section:name}`, expanded as a step
 // of their own.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // INTERPOLATION IS A SEPARATE STEP, WHICH IS THE POINT OF THIS MODULE.
 // configparser expands on the way OUT of `get`, so a program that reads
 // a value, changes something else and writes the file back has silently
@@ -29,7 +27,137 @@
 // answers the same fault, because to a caller the two are one problem.
 
 use inidoc
+use inidoc.{ IniDocument, IniEntry, IniSection }
 use inierror
+
+// ── The internals ────────────────────────────────────────────────────
+
+// A fresh fault list.
+fn no_faults() -> [inierror.IniFault]
+    let none: [inierror.IniFault] = []
+    none
+
+// A fresh entry list.
+fn no_entries() -> [IniEntry]
+    let none: [IniEntry] = []
+    none
+
+// The name a chain carries for one key: the section it lives in and the
+// key, joined with a newline neither can hold.
+fn chain_name(section: Str, key: Str) -> Str
+    "${section}\n${key}"
+
+// The section a lookup lands in for a name that did not name one: the
+// section asked for, then the fallback — the order `inidoc.get` uses.
+fn landing_section(doc: IniDocument, section: Str, name: Str) -> Str
+    if inidoc.get_local(doc, section, name) != None
+        return section
+    if doc.default_section != "" and doc.default_section != section
+        if inidoc.get_local(doc, doc.default_section, name) != None
+            return doc.default_section
+    section
+
+// The line the entry that answers this lookup is on, or 0 when nothing
+// answers it.
+fn line_in(doc: IniDocument, section: Str, name: Str) -> Int
+    match inidoc.entry(doc, section, name)
+        Some(e) => e.line
+        // cov: skip — `home` comes from `landing_section`, which asks
+        // the same question of the same document, so the entry that
+        // answered the lookup answers this one too.
+        None    => 0
+
+// One named reference resolved: where it lands, whether it has been
+// seen already in this chain, and the recursion into its value.
+//
+// `line` is the line of the value the REFERENCE is written in, which
+// is the line a fault is reported at — the value that closed a loop,
+// not the one that opened it.
+fn resolve_named(doc: IniDocument, section: Str, named_section: Str, name: Str,
+                 style: IniInterpolation, chain: [Str], line: Int) -> Result<Str, inierror.IniFault>
+    let where = if named_section == ""
+        section
+    else
+        named_section
+    let home = landing_section(doc, where, name)
+    let full = chain_name(home, name)
+    if list.contains(chain, full)
+        return Err(inierror.fault(IniInterpolationCycle, line, 1))
+    match inidoc.entry(doc, home, name)
+        Some(e) => resolve(doc, home, e.raw, style, list.concat(chain, [full]), e.line)
+        None    => Err(inierror.fault(IniUnknownReference, line, 1))
+
+// Every reference in a raw value expanded, one level of a recursive
+// resolution.  `chain` is the names already being resolved, so that a
+// value that comes back to itself is named a cycle rather than
+// followed until the depth limit; the limit catches the chain that is
+// merely long.
+//
+// A `%` or `$` that is neither an escape nor a well-formed reference
+// is a syntax fault, which is configparser's own answer and the reason
+// `escape` exists.
+fn resolve(doc: IniDocument, section: Str, raw: Str, style: IniInterpolation, chain: [Str],
+           line: Int) -> Result<Str, inierror.IniFault>
+    if list.len(chain) > INTERPOLATION_DEPTH_LIMIT
+        return Err(inierror.fault(IniInterpolationCycle, line, 1))
+    var out = ""
+    var plain = 0
+    var i = 0
+    let n = str.len(raw)
+    while i < n
+        let b = str.byte_at_or(raw, i, 0)
+        if style == IniInterpBasic and b == 37
+            let next = str.byte_at_or(raw, i + 1, 0)
+            if next == 37
+                out = "${out}${str.slice(raw, plain, i)}%"
+                i = i + 2
+                plain = i
+                continue
+            if next != 40
+                return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
+            let close = str.index_from(raw, ")s", i + 2) ?? -1
+            if close < 0
+                return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
+            out = "${out}${str.slice(raw, plain, i)}"
+            match resolve_named(doc, section, "", str.slice(raw, i + 2, close), style, chain, line)
+                Err(f)   =>
+                    return Err(f)
+                Ok(text) =>
+                    out = "${out}${text}"
+            i = close + 2
+            plain = i
+            continue
+        if style == IniInterpExtended and b == 36
+            let next = str.byte_at_or(raw, i + 1, 0)
+            if next == 36
+                out = "${out}${str.slice(raw, plain, i)}$"
+                i = i + 2
+                plain = i
+                continue
+            if next != 123
+                return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
+            let close = str.index_from(raw, "}", i + 2) ?? -1
+            if close < 0
+                return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
+            let parts = str.split(str.slice(raw, i + 2, close), ":")
+            if list.len(parts) > 2
+                return Err(inierror.fault(IniBadReference, line, 1))
+            let named = if list.len(parts) == 2
+                list.get(parts, 0, "")
+            else
+                ""
+            let name = list.get(parts, list.len(parts) - 1, "")
+            out = "${out}${str.slice(raw, plain, i)}"
+            match resolve_named(doc, section, named, name, style, chain, line)
+                Err(f)   =>
+                    return Err(f)
+                Ok(text) =>
+                    out = "${out}${text}"
+            i = close + 1
+            plain = i
+            continue
+        i = i + 1
+    Ok("${out}${str.slice(raw, plain, n)}")
 
 // How deep a chain of references may go before it is called a cycle.
 //
@@ -82,7 +210,10 @@ pub struct IniReference
 //     println(iniinterp.style_name(IniInterpExtended))
 // ```
 pub fn style_name(style: IniInterpolation) -> Str []
-    todo("ini-nv.iniinterp.style_name")
+    match style
+        IniInterpNone     => "none"
+        IniInterpBasic    => "basic"
+        IniInterpExtended => "extended"
 
 // One value, resolved.
 //
@@ -107,7 +238,17 @@ pub fn style_name(style: IniInterpolation) -> Str []
 // ```
 pub fn value(doc: inidoc.IniDocument, section: Str, key: Str,
              style: IniInterpolation) -> Result<?Str, inierror.IniFault> []
-    todo("ini-nv.iniinterp.value")
+    match inidoc.get(doc, section, key)
+        None      =>
+            return Ok(None)
+        Some(raw) =>
+            let home = landing_section(doc, section, key)
+            let line = line_in(doc, home, key)
+            match resolve(doc, home, raw, style, [chain_name(home, key)], line)
+                Err(f)   =>
+                    return Err(f)
+                Ok(text) =>
+                    return Ok(Some(text))
 
 // A raw string expanded as if it were a value of this section.
 //
@@ -129,7 +270,9 @@ pub fn value(doc: inidoc.IniDocument, section: Str, key: Str,
 // ```
 pub fn expand(doc: inidoc.IniDocument, section: Str, raw: Str,
               style: IniInterpolation) -> Result<Str, inierror.IniFault> []
-    todo("ini-nv.iniinterp.expand")
+    // Text that is not in the document has no name of its own, so the
+    // chain starts empty and a fault carries no line.
+    resolve(doc, section, raw, style, [], 0)
 
 // Every value in the document, expanded in place.
 //
@@ -152,7 +295,23 @@ pub fn expand(doc: inidoc.IniDocument, section: Str, raw: Str,
 // ```
 pub fn expand_document(doc: inidoc.IniDocument,
                        style: IniInterpolation) -> Result<inidoc.IniDocument, inierror.IniFault> []
-    todo("ini-nv.iniinterp.expand_document")
+    var sections: [IniSection] = []
+    for s in doc.sections
+        var entries: [IniEntry] = no_entries()
+        for e in s.entries
+            match resolve(doc, s.name, e.raw, style, [chain_name(s.name, e.key)], e.line)
+                Err(f)   =>
+                    return Err(f)
+                Ok(text) =>
+                    list.push(entries, IniEntry { key: e.key, raw: text,
+                                                  comments_above: e.comments_above,
+                                                  comment_after: e.comment_after,
+                                                  delimiter: e.delimiter, line: e.line })
+        list.push(sections, IniSection { name: s.name, entries: entries,
+                                         comments_above: s.comments_above,
+                                         comment_after: s.comment_after, line: s.line })
+    Ok(IniDocument { sections: sections, trailing_comments: doc.trailing_comments,
+                     default_section: doc.default_section })
 
 // The references a raw value makes, in the order they appear.
 //
@@ -169,7 +328,49 @@ pub fn expand_document(doc: inidoc.IniDocument,
 //     println("${list.len(refs)}")
 // ```
 pub fn references(raw: Str, style: IniInterpolation) -> [IniReference] []
-    todo("ini-nv.iniinterp.references")
+    var out: [IniReference] = []
+    if style == IniInterpNone
+        return out
+    var i = 0
+    let n = str.len(raw)
+    while i < n
+        let b = str.byte_at_or(raw, i, 0)
+        if style == IniInterpBasic and b == 37
+            let next = str.byte_at_or(raw, i + 1, 0)
+            if next == 37
+                i = i + 2
+                continue
+            if next == 40
+                let close = str.index_from(raw, ")s", i + 2) ?? -1
+                if close > 0
+                    list.push(out, IniReference { section: "",
+                                                  key: str.slice(raw, i + 2, close),
+                                                  at: i, length: close + 2 - i })
+                    i = close + 2
+                    continue
+            // a malformed one is not a reference; a caller that wants
+            // the fault asks `expand` or `check`, which can answer one
+            i = i + 1
+            continue
+        if style == IniInterpExtended and b == 36
+            let next = str.byte_at_or(raw, i + 1, 0)
+            if next == 36
+                i = i + 2
+                continue
+            if next == 123
+                let close = str.index_from(raw, "}", i + 2) ?? -1
+                if close > 0
+                    let parts = str.split(str.slice(raw, i + 2, close), ":")
+                    if list.len(parts) <= 2
+                        list.push(out, IniReference { section: (if list.len(parts) == 2 then list.get(parts, 0, "") else ""),
+                                                      key: list.get(parts, list.len(parts) - 1, ""),
+                                                      at: i, length: close + 1 - i })
+                        i = close + 1
+                        continue
+            i = i + 1
+            continue
+        i = i + 1
+    out
 
 // Whether a raw value holds any reference at all.
 //
@@ -184,7 +385,7 @@ pub fn references(raw: Str, style: IniInterpolation) -> [IniReference] []
 //     println("${has}")
 // ```
 pub fn has_references(raw: Str, style: IniInterpolation) -> Bool []
-    todo("ini-nv.iniinterp.has_references")
+    list.len(references(raw, style)) > 0
 
 // Text escaped so that expansion answers it unchanged.
 //
@@ -201,7 +402,11 @@ pub fn has_references(raw: Str, style: IniInterpolation) -> Bool []
 //     println(iniinterp.escape("100% done", IniInterpBasic))
 // ```
 pub fn escape(text: Str, style: IniInterpolation) -> Str []
-    todo("ini-nv.iniinterp.escape")
+    if style == IniInterpBasic
+        return str.replace(text, "%", "%%")
+    if style == IniInterpExtended
+        return str.replace(text, "$", "$$")
+    text
 
 // Every key whose value would fail to expand, with the fault each one
 // gets.
@@ -224,4 +429,12 @@ pub fn escape(text: Str, style: IniInterpolation) -> Str []
 //             println("${list.len(bad)}")
 // ```
 pub fn check(doc: inidoc.IniDocument, style: IniInterpolation) -> [inierror.IniFault] []
-    todo("ini-nv.iniinterp.check")
+    var bad: [inierror.IniFault] = no_faults()
+    if style == IniInterpNone
+        return bad
+    for s in doc.sections
+        for e in s.entries
+            match resolve(doc, s.name, e.raw, style, [chain_name(s.name, e.key)], e.line)
+                Err(f) => list.push(bad, f)
+                Ok(_)  => ()
+    bad

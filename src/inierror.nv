@@ -1,7 +1,5 @@
 // inierror.nv — the one fault type, and the line it happened on.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A LINE AND A COLUMN, NOT A BYTE OFFSET, and the difference from
 // xml-nv is the format's rather than a preference.  INI is a LINE
 // format: every construct begins and ends on one line, a person edits
@@ -56,6 +54,25 @@ pub enum IniFaultKind
     // A `${a:b:c}` — an extended reference with more than one colon,
     // which names no section and no key.
     IniBadReference
+    // A tree nested deeper than `inicfg.CONFIG_DEPTH` handed back to
+    // `inicfg.from_config`.  INI has no nesting.
+    IniTreeTooDeep
+    // A list holding a table or a list, in the same call.  A repeated
+    // key in an INI file holds scalars and nothing else.
+    IniListHoldsCompound
+    // A scalar where a table of sections belongs, in the same call.
+    // Every value in an INI file is inside a section.
+    IniScalarAtRoot
+    // A key `iniwrite.check` cannot write under the dialect: one
+    // holding a delimiter or a comment character, or one holding a
+    // newline.  A line made from it would read back as a different
+    // key, or as no key at all.
+    IniKeyNotWritable
+    // A value the same call cannot write: one holding a newline while
+    // continuations are off, one whose surrounding whitespace the
+    // reader would strip, or an empty one under a dialect that refuses
+    // empty values.
+    IniValueNotWritable
 
 // A fault: what, and which line.
 //
@@ -73,6 +90,40 @@ pub struct IniFault
     // 1-based, in bytes.  `1` when the whole line is the problem.
     column: Int
 
+// ── The sentence, in two halves ──────────────────────────────────────
+
+// What a kind says, as the second half of `fault_text`'s sentence.
+fn describe(kind: IniFaultKind) -> Str
+    match kind
+        IniMissingDelimiter       => "a key-value line with no delimiter on it"
+        IniUnterminatedSection    => "a section header that opened and never closed"
+        IniEmptySectionName       => "a section header with no name between the brackets"
+        IniEmptyKey               => "a delimiter with nothing before it"
+        IniKeyBeforeSection       => "a key written before the first section header"
+        IniContinuationWithoutKey => "an indented line with no key above it to continue"
+        IniDuplicateKey           => "the same key twice in one section"
+        IniDuplicateSection       => "the same section header twice"
+        IniBadInterpolationSyntax => "a reference that is never closed"
+        IniUnknownReference       => "a reference to a key nothing in scope has"
+        IniInterpolationCycle     => "a chain of references that comes back to where it started"
+        IniBadReference           => "an extended reference with more than one colon"
+        IniTreeTooDeep            => "a tree nested deeper than an INI file can write"
+        IniListHoldsCompound      => "a list holding a table or a list"
+        IniScalarAtRoot           => "a scalar where a table of sections belongs"
+        IniKeyNotWritable         => "a key the dialect has no way to write"
+        IniValueNotWritable       => "a value the reader would not read back"
+
+// The one-line sentence: what went wrong, the kind's name, and the line
+// it happened on.  A fault that carries no line — one built by hand, or
+// one about a document a program assembled rather than read — has no
+// line to name and does not invent one.
+fn fault_text(f: IniFault) -> Str
+    if f.line <= 0
+        return "${describe(f.kind)} (${kind_name(f.kind)})"
+    if f.column <= 1
+        return "line ${f.line}: ${describe(f.kind)} (${kind_name(f.kind)})"
+    "line ${f.line}, column ${f.column}: ${describe(f.kind)} (${kind_name(f.kind)})"
+
 // `IniFault` is an `Error`, which is what lets `Result<T, IniFault>`
 // exist at all — `iniread`'s `parse` and `read`, `iniinterp`'s
 // `value`, `expand` and `expand_document`, and `inicfg`'s four
@@ -80,10 +131,8 @@ pub struct IniFault
 impl Error for IniFault
     // The one-line message: `inierror.message`'s sentence, the kind's
     // name with the line it happened on.
-    //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("ini-nv.IniFault.message")
+        fault_text(self)
 
 // A fault from its parts.
 //
@@ -94,7 +143,7 @@ impl Error for IniFault
 //     println(inierror.kind_name(inierror.fault(IniDuplicateKey, 3, 1).kind))
 // ```
 pub fn fault(kind: IniFaultKind, line: Int, column: Int) -> IniFault []
-    todo("ini-nv.inierror.fault")
+    IniFault { kind: kind, line: line, column: column }
 
 // The kind's name, in the spelling a message uses.
 //
@@ -109,7 +158,24 @@ pub fn fault(kind: IniFaultKind, line: Int, column: Int) -> IniFault []
 //     println(inierror.kind_name(IniInterpolationCycle))
 // ```
 pub fn kind_name(kind: IniFaultKind) -> Str []
-    todo("ini-nv.inierror.kind_name")
+    match kind
+        IniMissingDelimiter       => "missing-delimiter"
+        IniUnterminatedSection    => "unterminated-section"
+        IniEmptySectionName       => "empty-section-name"
+        IniEmptyKey               => "empty-key"
+        IniKeyBeforeSection       => "key-before-section"
+        IniContinuationWithoutKey => "continuation-without-key"
+        IniDuplicateKey           => "duplicate-key"
+        IniDuplicateSection       => "duplicate-section"
+        IniBadInterpolationSyntax => "bad-interpolation-syntax"
+        IniUnknownReference       => "unknown-reference"
+        IniInterpolationCycle     => "interpolation-cycle"
+        IniBadReference           => "bad-reference"
+        IniTreeTooDeep            => "tree-too-deep"
+        IniListHoldsCompound      => "list-holds-compound"
+        IniScalarAtRoot           => "scalar-at-root"
+        IniKeyNotWritable         => "key-not-writable"
+        IniValueNotWritable       => "value-not-writable"
 
 // One line about the fault, with the line number in it.
 //
@@ -124,4 +190,4 @@ pub fn kind_name(kind: IniFaultKind) -> Str []
 //     println(inierror.message(inierror.fault(IniKeyBeforeSection, 1, 1)))
 // ```
 pub fn message(f: IniFault) -> Str []
-    todo("ini-nv.inierror.message")
+    fault_text(f)

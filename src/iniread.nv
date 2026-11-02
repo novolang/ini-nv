@@ -1,8 +1,6 @@
 // iniread.nv — text into a document, and the dialect switches that
 // decide what the text meant.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // INI HAS NO SPECIFICATION, which is the whole reason this module is
 // mostly options.  Almost every line of an INI file has a reading under
 // some implementation and a different reading under another: `a = b ;c`
@@ -28,7 +26,176 @@
 // novo-lang's `Str` is UTF-8.
 
 use inidoc
+use inidoc.{ IniDocument, IniEntry, IniSection }
 use inierror
+
+// A struct declared in one module cannot be built with a QUALIFIED
+// literal from another — `inidoc.IniEntry { … }` here is a parse error.
+// The selective import above puts the three names in scope so that the
+// bare literal compiles; the guide's other remedy, an exported
+// constructor per struct, would be new public API in `inidoc` for
+// nothing this module does not already have.
+
+// ── The internals ────────────────────────────────────────────────────
+
+// A fresh entry list, for the section a line is about to open.
+fn no_entries() -> [IniEntry]
+    let none: [IniEntry] = []
+    none
+
+// A fresh comment list.
+fn no_comments() -> [Str]
+    let none: [Str] = []
+    none
+
+// An entry with nothing in it: the argument `list.get` is handed for
+// an index that is not there, which the two scans below never produce.
+fn blank_entry() -> IniEntry
+    IniEntry { key: "", raw: "", comments_above: no_comments(),
+               comment_after: None, delimiter: 0, line: 0 }
+
+// The entry at an index a scan produced.
+fn entry_from(entries: [IniEntry], i: Int) -> IniEntry
+    list.get(entries, i, blank_entry())
+
+// The first index of this key, or -1.
+fn entry_index_of(entries: [IniEntry], key: Str) -> Int
+    var i = 0
+    for e in entries
+        if e.key == key
+            return i
+        i = i + 1
+    -1
+
+// The first index of this section name, or -1.
+fn section_at(sections: [IniSection], name: Str) -> Int
+    var i = 0
+    for s in sections
+        if s.name == name
+            return i
+        i = i + 1
+    -1
+
+// The section at an index a scan produced.
+fn section_from(sections: [IniSection], i: Int) -> IniSection
+    list.get(sections, i, IniSection { name: "", entries: no_entries(),
+                                       comments_above: no_comments(),
+                                       comment_after: None, line: 0 })
+
+// Whether a byte is one of a list of bytes.
+fn has_byte(xs: [Int], b: Int) -> Bool
+    for x in xs
+        if x == b
+            return true
+    false
+
+// Whether a byte separates a key from its value under this dialect.
+fn is_delimiter_byte(b: Int, options: IniOptions) -> Bool
+    has_byte(options.delimiters, b)
+
+// Whether a byte starts a whole-line comment under this dialect.
+fn is_comment_byte(b: Int, options: IniOptions) -> Bool
+    has_byte(options.comment_prefixes, b)
+
+// Whether a byte starts an inline comment under this dialect.
+fn is_inline_byte(b: Int, options: IniOptions) -> Bool
+    has_byte(options.inline_comment_prefixes, b)
+
+// The two bytes INI counts as whitespace around a key or a value.
+fn is_space_byte(b: Int) -> Bool
+    b == 32 or b == 9
+
+// How far a line is indented, in bytes.  The whole line when it holds
+// nothing else, which is the answer a caller asking about a blank line
+// gets — neither caller asks, because both check for one first.
+fn indent_width(line: Str) -> Int
+    var i = 0
+    while i < str.len(line) and is_space_byte(str.byte_at_or(line, i, 0))
+        i = i + 1
+    i
+
+// The first delimiter byte on a trimmed line, or -1.
+fn delimiter_at(line: Str, options: IniOptions) -> Int
+    var i = 0
+    while i < str.len(line)
+        if is_delimiter_byte(str.byte_at_or(line, i, 0), options)
+            return i
+        i = i + 1
+    -1
+
+// Where an inline comment starts in the text after a delimiter: the
+// first prefix byte that begins the text or follows whitespace, which
+// is configparser's own rule and the one that keeps `http://x/#frag`
+// whole.  -1 when there is none.
+fn inline_at(rest: Str, options: IniOptions) -> Int
+    var i = 0
+    while i < str.len(rest)
+        if is_inline_byte(str.byte_at_or(rest, i, 0), options)
+            if i == 0 or is_space_byte(str.byte_at_or(rest, i - 1, 0))
+                return i
+        i = i + 1
+    -1
+
+// The start of the whitespace run an inline comment is written after.
+// The run is part of the comment so that a round trip keeps the bytes
+// between a value and the comment that follows it.
+fn inline_run_start(rest: Str, at: Int) -> Int
+    var s = at
+    while s > 0 and is_space_byte(str.byte_at_or(rest, s - 1, 0))
+        s = s - 1
+    s
+
+// The value text and the comment written after it, from the text that
+// followed a delimiter.  `None` is "no inline comment on this line".
+fn split_value(rest: Str, options: IniOptions) -> (Str, ?Str)
+    let cut = inline_at(rest, options)
+    if cut < 0
+        return (trimmed(rest, options), None)
+    let before = str.slice(rest, 0, cut)
+    let start = if options.trim_values and str.trim(before) != ""
+        inline_run_start(rest, cut)
+    else
+        cut
+    (trimmed(before, options), Some(str.slice(rest, start, str.len(rest))))
+
+// A value text as the dialect wants it.
+fn trimmed(text: Str, options: IniOptions) -> Str
+    if options.trim_values
+        return str.trim(text)
+    text
+
+// The comment written after a section header, from the text that
+// followed the closing bracket.  `None` when nothing follows it but
+// whitespace, or when what follows is neither a comment prefix nor an
+// inline one.
+fn after_header(tail: Str, options: IniOptions) -> ?Str
+    let t = str.trim(tail)
+    if t == ""
+        return None
+    let b = str.byte_at_or(t, 0, 0)
+    if is_comment_byte(b, options) or is_inline_byte(b, options)
+        return Some(tail)
+    None
+
+// Where a line ends: the next newline at or after `pos`, or the end of
+// the text.
+fn line_end(text: Str, pos: Int, n: Int) -> Int
+    match str.index_from(text, "\n", pos)
+        Some(i) => i
+        None    => n
+
+// Put the section the parser was building into the document: back where
+// it already stands when a header re-opened one, at the end otherwise.
+// A `var` list parameter is how a helper writes through to the caller's
+// list; the answer is not returned because there is nothing to answer.
+fn close_section(var sections: [IniSection], at: Int, name: Str, entries: [IniEntry], above: [Str],
+                 after: ?Str, head_line: Int)
+    let s = IniSection { name: name, entries: entries, comments_above: above,
+                         comment_after: after, line: head_line }
+    if at >= 0
+        sections[at] = s
+    else
+        list.push(sections, s)
 
 // What to do about the same key, or the same section, twice.
 //
@@ -119,7 +286,18 @@ pub struct IniOptions
 //     println(iniread.defaults().default_section)
 // ```
 pub fn defaults() -> IniOptions []
-    todo("ini-nv.iniread.defaults")
+    IniOptions { delimiters: [61, 58],
+                 comment_prefixes: [35, 59],
+                 inline_comment_prefixes: [],
+                 continuations: true,
+                 lowercase_keys: false,
+                 implicit_section: "",
+                 allow_empty_values: true,
+                 allow_no_value: false,
+                 duplicate_keys: IniDupRefuse,
+                 duplicate_sections: IniDupRefuse,
+                 default_section: "DEFAULT",
+                 trim_values: true }
 
 // What Python's `configparser` does with its own defaults.
 //
@@ -135,7 +313,9 @@ pub fn defaults() -> IniOptions []
 //     println("${iniread.configparser().lowercase_keys}")
 // ```
 pub fn configparser() -> IniOptions []
-    todo("ini-nv.iniread.configparser")
+    var o = defaults()
+    o.lowercase_keys = true
+    o
 
 // What the `rust-ini` crate does with its own defaults.
 //
@@ -150,7 +330,11 @@ pub fn configparser() -> IniOptions []
 //     println(iniread.rust_ini().default_section)
 // ```
 pub fn rust_ini() -> IniOptions []
-    todo("ini-nv.iniread.rust_ini")
+    var o = defaults()
+    o.inline_comment_prefixes = [59]
+    o.duplicate_keys = IniDupKeepAll
+    o.default_section = ""
+    o
 
 // Read a whole file's text into a document.
 //
@@ -168,7 +352,177 @@ pub fn rust_ini() -> IniOptions []
 //         Ok(doc) => println(inidoc.get(doc, "web", "port") ?? "unset")
 // ```
 pub fn parse(text: Str, options: IniOptions) -> Result<inidoc.IniDocument, inierror.IniFault> []
-    todo("ini-nv.iniread.parse")
+    var sections: [IniSection] = []
+    var pending: [Str] = []
+    var entries: [IniEntry] = []
+    var name = ""
+    var above: [Str] = []
+    var after: ?Str = None
+    var head_line = 0
+    var open = false
+    var at = -1
+    var last_entry = -1
+    var last_indent = 0
+    var pos = 0
+    var line_no = 1
+    let n = str.len(text)
+    while pos < n
+        let eol = line_end(text, pos, n)
+        var raw = str.slice(text, pos, eol)
+        if str.ends_with(raw, "\r")
+            raw = str.slice(raw, 0, str.len(raw) - 1)
+        let ln = line_no
+        pos = eol + 1
+        line_no = line_no + 1
+        let t = str.trim(raw)
+        if t == ""
+            list.push(pending, "")
+            continue
+        let first = str.byte_at_or(t, 0, 0)
+        if is_comment_byte(first, options)
+            list.push(pending, raw)
+            continue
+        let indent = indent_width(raw)
+        if options.continuations and indent > 0
+            if last_entry >= 0 and indent > last_indent
+                let prev = entry_from(entries, last_entry)
+                let more = if options.trim_values
+                    str.trim(raw)
+                else
+                    raw
+                entries[last_entry] = IniEntry { key: prev.key,
+                                                 raw: "${prev.raw}\n${more}",
+                                                 comments_above: prev.comments_above,
+                                                 comment_after: prev.comment_after,
+                                                 delimiter: prev.delimiter,
+                                                 line: prev.line }
+                continue
+            if delimiter_at(t, options) < 0 and not options.allow_no_value
+                return Err(inierror.fault(IniContinuationWithoutKey, ln, 1))
+        if first == 91
+            let close = str.index(t, "]") ?? -1
+            if close < 0
+                return Err(inierror.fault(IniUnterminatedSection, ln, 1))
+            let sname = str.trim(str.slice(t, 1, close))
+            if sname == ""
+                return Err(inierror.fault(IniEmptySectionName, ln, 1))
+            let tail = after_header(str.slice(t, close + 1, str.len(t)), options)
+            let seen = section_at(sections, sname)
+            let again = open and name == sname
+            if seen >= 0 or again
+                if options.duplicate_sections == IniDupRefuse
+                    return Err(inierror.fault(IniDuplicateSection, ln, 1))
+                if options.duplicate_sections != IniDupKeepAll
+                    // First-wins and last-wins agree on a SECTION: the
+                    // header of a name already there continues that
+                    // section rather than starting a second one of the
+                    // same name — which is the enum's own words for
+                    // last-wins, and for first-wins the later header is
+                    // dropped with its entries landing in the section
+                    // that stands.  What the later values do to the
+                    // earlier ones is `duplicate_keys`' business.
+                    if seen >= 0
+                        close_section(var sections, at, name, entries, above, after, head_line)
+                        let prev = section_from(sections, seen)
+                        name = prev.name
+                        entries = list.clone(prev.entries)
+                        above = list.clone(prev.comments_above)
+                        after = prev.comment_after
+                        head_line = prev.line
+                        at = seen
+                    last_entry = -1
+                    last_indent = indent
+                    continue
+                // keep all: this header starts a second section of that
+                // name, at the end, where it was written
+                if open
+                    close_section(var sections, at, name, entries, above, after, head_line)
+                entries = no_entries()
+                name = sname
+                above = pending
+                after = tail
+                head_line = ln
+                at = -1
+                open = true
+                pending = []
+                last_entry = -1
+                last_indent = indent
+                continue
+            if open
+                close_section(var sections, at, name, entries, above, after, head_line)
+            entries = no_entries()
+            name = sname
+            above = pending
+            after = tail
+            head_line = ln
+            at = -1
+            open = true
+            pending = []
+            last_entry = -1
+            last_indent = indent
+            continue
+        // a key-value line, or the implicit section's first one
+        if not open
+            if options.implicit_section == ""
+                return Err(inierror.fault(IniKeyBeforeSection, ln, 1))
+            name = options.implicit_section
+            above = pending
+            after = None
+            head_line = 0
+            entries = no_entries()
+            at = -1
+            open = true
+            pending = []
+            last_entry = -1
+        let d = delimiter_at(t, options)
+        var key = ""
+        var value = ""
+        var comment: ?Str = None
+        var delim = 0
+        if d < 0
+            if not options.allow_no_value
+                return Err(inierror.fault(IniMissingDelimiter, ln, 1))
+            key = t
+        else
+            key = str.trim(str.slice(t, 0, d))
+            if key == ""
+                return Err(inierror.fault(IniEmptyKey, ln, 1))
+            delim = str.byte_at_or(t, d, 0)
+            // The value comes from the UNTRIMMED line, because the
+            // trailing whitespace of a value is the value's own when
+            // the dialect says `trim_values = false`, and `t` has
+            // already lost it.  `lead` is how many bytes the trim took
+            // off the front, so `t`'s offsets still name the bytes.
+            let lead = str.len(raw) - str.len(str.trim_start(raw))
+            let (text_of, note) = split_value(str.slice(raw, lead + d + 1, str.len(raw)), options)
+            value = text_of
+            comment = note
+            if value == "" and not options.allow_empty_values
+                return Err(inierror.fault(IniValueNotWritable, ln, 1))
+        if options.lowercase_keys
+            key = str.lower(key)
+        let e = IniEntry { key: key, raw: value, comments_above: pending,
+                           comment_after: comment, delimiter: delim, line: ln }
+        pending = []
+        let held = entry_index_of(entries, key)
+        if held >= 0
+            if options.duplicate_keys == IniDupRefuse
+                return Err(inierror.fault(IniDuplicateKey, ln, 1))
+            if options.duplicate_keys == IniDupFirstWins
+                continue
+            if options.duplicate_keys == IniDupLastWins
+                entries[held] = e
+                last_entry = held
+                last_indent = indent
+                continue
+        entries = list.push(entries, e)
+        last_entry = list.len(entries) - 1
+        last_indent = indent
+        continue
+    if open
+        close_section(var sections, at, name, entries, above, after, head_line)
+    Ok(IniDocument { sections: sections, trailing_comments: pending,
+                     default_section: options.default_section })
 
 // Read with `defaults()`, for a caller who has no opinion.
 //
@@ -181,8 +535,8 @@ pub fn parse(text: Str, options: IniOptions) -> Result<inidoc.IniDocument, inier
 //         Err(_)  => println("did not parse")
 //         Ok(doc) => println(inidoc.get(doc, "web", "port") ?? "unset")
 // ```
-pub fn read(text: Str) -> Result<inidoc.IniDocument, inierror.IniFault> []
-    todo("ini-nv.iniread.read")
+pub fn read(text: Str) -> Result<IniDocument, inierror.IniFault> []
+    parse(text, defaults())
 
 // What one line is, before any policy is applied.
 //
@@ -217,7 +571,27 @@ pub enum IniLineKind
 //         _                       => println("not a section header")
 // ```
 pub fn classify(line: Str, options: IniOptions) -> IniLineKind []
-    todo("ini-nv.iniread.classify")
+    let t = str.trim(line)
+    if t == ""
+        return IniBlankLine
+    let first = str.byte_at_or(t, 0, 0)
+    if is_comment_byte(first, options)
+        return IniCommentLine(str.slice(t, 1, str.len(t)))
+    if first == 91
+        let close = str.index(t, "]") ?? -1
+        if close >= 0
+            return IniSectionLine(str.trim(str.slice(t, 1, close)),
+                                  after_header(str.slice(t, close + 1, str.len(t)), options))
+    let d = delimiter_at(t, options)
+    if d >= 0
+        let (value, comment) = split_value(str.slice(t, d + 1, str.len(t)), options)
+        return IniEntryLine(str.trim(str.slice(t, 0, d)), value, comment,
+                            str.byte_at_or(t, d, 0))
+    if options.allow_no_value
+        return IniEntryLine(t, "", None, 0)
+    if indent_width(line) > 0
+        return IniContinuationLine(line)
+    IniEntryLine(t, "", None, 0)
 
 // Whether a string is usable as a section name under a dialect.
 //
@@ -233,7 +607,11 @@ pub fn classify(line: Str, options: IniOptions) -> IniLineKind []
 //     println("${ok}")
 // ```
 pub fn is_section_name(name: Str, options: IniOptions) -> Bool []
-    todo("ini-nv.iniread.is_section_name")
+    if str.contains(name, "]")
+        return false
+    if str.contains(name, "\n")
+        return false
+    true
 
 // Whether a string is usable as a key under a dialect.
 //
@@ -248,4 +626,15 @@ pub fn is_section_name(name: Str, options: IniOptions) -> Bool []
 //     println("${ok}")
 // ```
 pub fn is_key(key: Str, options: IniOptions) -> Bool []
-    todo("ini-nv.iniread.is_key")
+    if key == ""
+        return false
+    if str.contains(key, "\n")
+        return false
+    if is_comment_byte(str.byte_at_or(key, 0, 0), options)
+        return false
+    var i = 0
+    while i < str.len(key)
+        if is_delimiter_byte(str.byte_at_or(key, i, 0), options)
+            return false
+        i = i + 1
+    true

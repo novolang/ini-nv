@@ -1,8 +1,6 @@
 // iniwrite.nv — a document back out as text, with the comments and the
 // order still in it.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // NOTHING HERE WRITES.  Every function answers a `Str` or appends to a
 // buffer the caller owns; nothing opens a file and nothing prints.
 // `docs/publishing.md` § Design is explicit that a library returns the
@@ -28,9 +26,188 @@
 // escaping, for the same reason — `iniinterp.escape` handles the one
 // character that has a meaning, and nothing else does.
 
+use std.bytes
 use inidoc
 use inierror
 use iniread
+
+// ── The internals ────────────────────────────────────────────────────
+
+// A fresh byte list.
+fn no_bytes() -> [u8]
+    let none: [u8] = []
+    none
+
+// The delimiter character an entry is written with: its own when it
+// has one, the style's when a caller built the entry and left it `0`.
+fn delimiter_of(e: inidoc.IniEntry, style: IniStyle) -> Int
+    if e.delimiter == 0
+        return style.delimiter
+    e.delimiter
+
+fn delimiter_text(e: inidoc.IniEntry, style: IniStyle) -> Str
+    str.from_byte(delimiter_of(e, style))
+
+// One comment as a line.  A comment that came from a file carries its
+// own prefix and is written back unchanged; one a caller wrote with
+// `inidoc.set_with_comment` is text and gets the style's prefix.  An
+// EMPTY comment is a blank line, which is not a comment at all.
+fn comment_text(text: Str, style: IniStyle) -> Str
+    let bare = str.trim_start(text)
+    if str.starts_with(bare, "#") or str.starts_with(bare, ";")
+        return text
+    if str.starts_with(text, " ") or str.starts_with(text, "\t")
+        return "${str.from_byte(style.comment_prefix)}${text}"
+    "${str.from_byte(style.comment_prefix)} ${text}"
+
+// A comment list as lines.  `exact` is the round trip's mode: the
+// blank lines the file had are part of what it reproduces, and an
+// imposing style replaces them with its own separators.
+fn comment_lines_of(texts: [Str], style: IniStyle, exact: Bool) -> [Str]
+    var out: [Str] = []
+    for t in texts
+        if t == ""
+            if exact
+                list.push(out, "")
+            continue
+        list.push(out, comment_text(t, style))
+    out
+
+// The first physical line of an entry: the key, the delimiter, the
+// first line of the value, and the comment that was on that line.
+//
+// The two conventional spellings, which is what `spaces_around_delimiter`
+// means in practice: `=` with a space on each side (`port = 8080`) and
+// every other delimiter with one only after it (`host: localhost`).
+// Both are in the file the round trip is asserted against, and an
+// entry records its delimiter character rather than the whitespace
+// around it, so this is where that whitespace is decided.
+fn entry_head(e: inidoc.IniEntry, style: IniStyle) -> Str
+    let first = list.get(str.split(e.raw, "\n"), 0, "")
+    var head = "${e.key}"
+    if style.spaces_around_delimiter and delimiter_of(e, style) == 61
+        head = "${head} ${delimiter_text(e, style)}"
+    else
+        head = "${head}${delimiter_text(e, style)}"
+    if not style.spaces_around_delimiter
+        head = "${head}${first}"
+    else if str.starts_with(first, " ") or str.starts_with(first, "\t")
+        head = "${head}${first}"
+    else
+        head = "${head} ${first}"
+    match e.comment_after
+        Some(c) => "${head}${c}"
+        None    => head
+
+// An entry as lines: the comment above it, its own line, and — for a
+// value that holds newlines — one indented line per further line.  The
+// four spaces are what `iniread` reads back as a continuation of the
+// key above, and the comment goes on the FIRST line because that is
+// where the reader takes it from.
+fn entry_lines(e: inidoc.IniEntry, style: IniStyle, exact: Bool) -> [Str]
+    var out: [Str] = comment_lines_of(e.comments_above, style, exact)
+    list.push(out, entry_head(e, style))
+    let parts = str.split(e.raw, "\n")
+    for part in list.skip(parts, 1)
+        list.push(out, "    ${part}")
+    out
+
+// A section as lines.
+fn section_lines(s: inidoc.IniSection, style: IniStyle, exact: Bool) -> [Str]
+    var out: [Str] = comment_lines_of(s.comments_above, style, exact)
+    match s.comment_after
+        Some(c) => list.push(out, "[${s.name}]${c}")
+        None    => list.push(out, "[${s.name}]")
+    for e in s.entries
+        for line in entry_lines(e, style, exact)
+            list.push(out, line)
+    out
+
+// Where the fallback section is, if the style wants it first and the
+// document has one.  -1 when it is not asked for or not there.
+fn fallback_index(doc: inidoc.IniDocument, style: IniStyle) -> Int
+    if not style.default_section_first
+        return -1
+    if doc.default_section == ""
+        return -1
+    let names = inidoc.section_names(doc)
+    var i = 0
+    while i < list.len(names)
+        if list.get(names, i, "") == doc.default_section
+            return i
+        i = i + 1
+    -1
+
+// The whole document as lines, without their terminators.
+//
+// `exact` is the round trip's mode.  In it the document is written in
+// the order it was read, with the blank lines it recorded, which is
+// what makes `round_trip` the identity.  Otherwise the style decides
+// the blank lines and the fallback section is emitted first.
+fn lines_of(doc: inidoc.IniDocument, style: IniStyle, exact: Bool) -> [Str]
+    var out: [Str] = []
+    if exact
+        for s in doc.sections
+            for line in section_lines(s, style, exact)
+                list.push(out, line)
+        for line in comment_lines_of(doc.trailing_comments, style, exact)
+            list.push(out, line)
+        return out
+    let first = fallback_index(doc, style)
+    var emitted = 0
+    var n = 0
+    for s in doc.sections
+        if n == first
+            for line in section_lines(s, style, exact)
+                list.push(out, line)
+            emitted = 1
+        n = n + 1
+    n = 0
+    for s in doc.sections
+        if n != first
+            if style.blank_before_section and emitted > 0
+                list.push(out, "")
+            for line in section_lines(s, style, exact)
+                list.push(out, line)
+            emitted = emitted + 1
+        n = n + 1
+    for line in comment_lines_of(doc.trailing_comments, style, exact)
+        list.push(out, line)
+    out
+
+// The lines joined, each with a terminator.  A document with no lines
+// is no text at all rather than one newline.
+fn document_text(doc: inidoc.IniDocument, style: IniStyle, exact: Bool) -> Str
+    let lines = lines_of(doc, style, exact)
+    if list.len(lines) == 0
+        return ""
+    "${str.join(lines, style.newline)}${style.newline}"
+
+// Why a value cannot be written under a dialect, or `None`.
+fn value_fault(raw: Str, options: iniread.IniOptions, line: Int) -> ?inierror.IniFault
+    if str.contains(raw, "\n") and not options.continuations
+        return Some(inierror.fault(IniValueNotWritable, line, 1))
+    if raw == "" and not options.allow_empty_values
+        return Some(inierror.fault(IniValueNotWritable, line, 1))
+    if options.trim_values and str.trim(raw) != raw
+        return Some(inierror.fault(IniValueNotWritable, line, 1))
+    if cuts_a_comment(raw, options)
+        return Some(inierror.fault(IniValueNotWritable, line, 1))
+    None
+
+// Whether the reader would take part of this value for an inline
+// comment: a prefix byte that begins it or follows whitespace.
+fn cuts_a_comment(raw: Str, options: iniread.IniOptions) -> Bool
+    var i = 0
+    while i < str.len(raw)
+        let b = str.byte_at_or(raw, i, 0)
+        if list.contains(options.inline_comment_prefixes, b)
+            if i == 0
+                return true
+            if str.byte_at_or(raw, i - 1, 0) == 32 or str.byte_at_or(raw, i - 1, 0) == 9
+                return true
+        i = i + 1
+    false
 
 // How a rendered document is spelled, where the document has no
 // opinion of its own.
@@ -70,7 +247,9 @@ pub struct IniStyle
 //     println("${iniwrite.standard().spaces_around_delimiter}")
 // ```
 pub fn standard() -> IniStyle []
-    todo("ini-nv.iniwrite.standard")
+    IniStyle { delimiter: 61, spaces_around_delimiter: true, comment_prefix: 35,
+               blank_before_section: true, default_section_first: true,
+               newline: "\n" }
 
 // No spaces around the delimiter, no blank lines between sections.
 //
@@ -84,7 +263,9 @@ pub fn standard() -> IniStyle []
 //     println("${iniwrite.compact().blank_before_section}")
 // ```
 pub fn compact() -> IniStyle []
-    todo("ini-nv.iniwrite.compact")
+    IniStyle { delimiter: 61, spaces_around_delimiter: false, comment_prefix: 35,
+               blank_before_section: false, default_section_first: true,
+               newline: "\n" }
 
 // `standard()` with `\r\n` endings.
 //
@@ -95,7 +276,9 @@ pub fn compact() -> IniStyle []
 //     println("${iniwrite.windows().default_section_first}")
 // ```
 pub fn windows() -> IniStyle []
-    todo("ini-nv.iniwrite.windows")
+    IniStyle { delimiter: 61, spaces_around_delimiter: true, comment_prefix: 35,
+               blank_before_section: true, default_section_first: true,
+               newline: "\r\n" }
 
 // The document back out, byte for byte as it was read.
 //
@@ -118,7 +301,7 @@ pub fn windows() -> IniStyle []
 //         Ok(doc) => println(iniwrite.round_trip(doc))
 // ```
 pub fn round_trip(doc: inidoc.IniDocument) -> Str []
-    todo("ini-nv.iniwrite.round_trip")
+    document_text(doc, standard(), true)
 
 // The document rendered in a style, overriding what it remembers.
 //
@@ -136,7 +319,7 @@ pub fn round_trip(doc: inidoc.IniDocument) -> Str []
 //         Ok(doc) => println(iniwrite.render(doc, iniwrite.standard()))
 // ```
 pub fn render(doc: inidoc.IniDocument, style: IniStyle) -> Str []
-    todo("ini-nv.iniwrite.render")
+    document_text(doc, style, false)
 
 // The document rendered into a buffer the caller owns.
 //
@@ -153,7 +336,16 @@ pub fn render(doc: inidoc.IniDocument, style: IniStyle) -> Str []
 //     println("${list.len(out)}")
 // ```
 pub fn render_into(out: [u8], doc: inidoc.IniDocument, style: IniStyle) -> [u8] []
-    todo("ini-nv.iniwrite.render_into")
+    // The parameter is not `var`, so the answer is the caller's buffer
+    // and this document's bytes as one new list.
+    var extra: [u8] = no_bytes()
+    let nl = bytes.to_byte_list(bytes.from_str(style.newline))
+    for line in lines_of(doc, style, false)
+        for b in bytes.to_byte_list(bytes.from_str(line))
+            list.push(extra, b)
+        for b in nl
+            list.push(extra, b)
+    list.concat(out, extra)
 
 // One section rendered on its own.
 //
@@ -170,7 +362,12 @@ pub fn render_into(out: [u8], doc: inidoc.IniDocument, style: IniStyle) -> [u8] 
 //         None    => println("no such section")
 // ```
 pub fn render_section(section: inidoc.IniSection, style: IniStyle) -> Str []
-    todo("ini-nv.iniwrite.render_section")
+    // A section on its own has no style decision to make about a blank
+    // line before a header that is not there, so its own trivia is
+    // written as it stands.  A section always has at least its header,
+    // so there is no empty answer to guard for.
+    let lines = section_lines(section, style, true)
+    "${str.join(lines, style.newline)}${style.newline}"
 
 // Check that a document can be written under a dialect and answer the
 // first thing that cannot.
@@ -196,7 +393,20 @@ pub fn render_section(section: inidoc.IniSection, style: IniStyle) -> Str []
 //         None    => println("it renders")
 // ```
 pub fn check(doc: inidoc.IniDocument, options: iniread.IniOptions) -> ?inierror.IniFault []
-    todo("ini-nv.iniwrite.check")
+    for s in doc.sections
+        if s.name == ""
+            return Some(inierror.fault(IniEmptySectionName, s.line, 1))
+        if not iniread.is_section_name(s.name, options)
+            return Some(inierror.fault(IniUnterminatedSection, s.line, 1))
+        for e in s.entries
+            if e.key == ""
+                return Some(inierror.fault(IniEmptyKey, e.line, 1))
+            if not iniread.is_key(e.key, options)
+                return Some(inierror.fault(IniKeyNotWritable, e.line, 1))
+            let bad = value_fault(e.raw, options, e.line)
+            if bad != None
+                return bad
+    None
 
 // How many bytes rendering this document will produce.
 //
@@ -213,4 +423,7 @@ pub fn check(doc: inidoc.IniDocument, options: iniread.IniOptions) -> ?inierror.
 //     println("${n}")
 // ```
 pub fn rendered_len(doc: inidoc.IniDocument, style: IniStyle) -> Int []
-    todo("ini-nv.iniwrite.rendered_len")
+    var n = 0
+    for line in lines_of(doc, style, false)
+        n = n + str.len(line) + str.len(style.newline)
+    n

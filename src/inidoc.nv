@@ -1,8 +1,6 @@
 // inidoc.nv — the document, with everything that was in the file still
 // in it, and the edits that keep it that way.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE DOCUMENT KEEPS THE TRIVIA, and that is the decision every other
 // one here follows from.  An INI file is almost always a file a PERSON
 // wrote and a person will read again: it has comments explaining why a
@@ -30,6 +28,204 @@
 
 use inierror
 
+// ── The internals ────────────────────────────────────────────────────
+
+// A fresh empty comment list, for a place that has no comments.
+fn no_comments() -> [Str]
+    let none: [Str] = []
+    none
+
+// A fresh empty entry list, for a place that has no entries.
+fn no_entries() -> [IniEntry]
+    let none: [IniEntry] = []
+    none
+
+// A fresh empty section list, for a document being built.
+fn no_sections() -> [IniSection]
+    let none: [IniSection] = []
+    none
+
+// A one-entry list.  A `let`-bound literal cannot be pushed into, so
+// the list a fresh section starts with is built here.
+fn one_entry(e: IniEntry) -> [IniEntry]
+    var out: [IniEntry] = []
+    list.push(out, e)
+    out
+
+// The first section with this name, or -1.
+fn section_index(doc: IniDocument, name: Str) -> Int
+    section_index_in(doc.sections, name)
+
+// The same, over a section list an edit is building.
+fn section_index_in(sections: [IniSection], name: Str) -> Int
+    var i = 0
+    for s in sections
+        if s.name == name
+            return i
+        i = i + 1
+    -1
+
+// The first entry with this key in a section of this name.
+fn entry_of(doc: IniDocument, section_name: Str, key: Str) -> ?IniEntry
+    for s in doc.sections
+        if s.name == section_name
+            match entry_with(s.entries, key)
+                Some(e) =>
+                    return Some(e)
+                None    => ()
+    None
+
+// The first entry with this key, or -1.
+fn entry_index(entries: [IniEntry], key: Str) -> Int
+    var i = 0
+    for e in entries
+        if e.key == key
+            return i
+        i = i + 1
+    -1
+
+// A section with this name, all of them searched in order.
+fn section_with(sections: [IniSection], name: Str) -> ?IniSection
+    for s in sections
+        if s.name == name
+            return Some(s)
+    None
+
+// An entry with this key, the first of them.
+fn entry_with(entries: [IniEntry], key: Str) -> ?IniEntry
+    for e in entries
+        if e.key == key
+            return Some(e)
+    None
+
+// A document with the same trivia and these sections.
+fn rebuilt(doc: IniDocument, sections: [IniSection]) -> IniDocument
+    IniDocument { sections: sections, trailing_comments: doc.trailing_comments,
+                  default_section: doc.default_section }
+
+// A section with the same trivia and these entries.
+fn rebuilt_section(s: IniSection, entries: [IniEntry]) -> IniSection
+    IniSection { name: s.name, entries: entries, comments_above: s.comments_above,
+                 comment_after: s.comment_after, line: s.line }
+
+// An entry for a caller who is building rather than editing: no
+// delimiter and no line, which is what makes the writer fall back on
+// the style's spelling.
+fn new_entry(key: Str, value: Str, comments: ?[Str]) -> IniEntry
+    IniEntry { key: key, raw: value,
+               comments_above: list.clone(comments ?? no_comments()),
+               comment_after: None, delimiter: 0, line: 0 }
+
+// One section with a key set in it.  `None` in `comments` keeps the
+// comments the entry already had; `Some` replaces them.
+fn set_in_section(s: IniSection, key: Str, value: Str, comments: ?[Str]) -> IniSection
+    var entries: [IniEntry] = []
+    var touched = false
+    for e in s.entries
+        if e.key == key and not touched
+            touched = true
+            let held = if comments == None
+                e.comments_above
+            else
+                list.clone(comments ?? no_comments())
+            let changed = IniEntry { key: e.key, raw: value, comments_above: held,
+                                     comment_after: e.comment_after,
+                                     delimiter: e.delimiter, line: e.line }
+            entries = list.push(entries, changed)
+        else
+            entries = list.push(entries, e)
+    if not touched
+        entries = list.push(entries, new_entry(key, value, comments))
+    rebuilt_section(s, entries)
+
+// One section with this key gone, every occurrence of it.
+fn without_entry(s: IniSection, key: Str) -> IniSection
+    var entries: [IniEntry] = []
+    for e in s.entries
+        if e.key == key
+            continue
+        entries = list.push(entries, e)
+    rebuilt_section(s, entries)
+
+// The document's sections with one key set in the first section of this
+// name, and a section made for it if there was none.
+fn with_value(doc: IniDocument, section_name: Str, key: Str, value: Str,
+              comments: ?[Str]) -> IniDocument
+    var sections: [IniSection] = []
+    var touched = false
+    for s in doc.sections
+        if s.name == section_name and not touched
+            touched = true
+            sections = list.push(sections, set_in_section(s, key, value, comments))
+        else
+            sections = list.push(sections, s)
+    if not touched
+        let fresh = IniSection { name: section_name,
+                                 entries: one_entry(new_entry(key, value, comments)),
+                                 comments_above: no_comments(), comment_after: None,
+                                 line: 0 }
+        sections = list.push(sections, fresh)
+    rebuilt(doc, sections)
+
+// The entries a key has in the sections of this name, in order.
+fn raw_values(doc: IniDocument, section_name: Str, key: Str) -> [Str]
+    var out: [Str] = []
+    for s in doc.sections
+        if s.name == section_name
+            for e in s.entries
+                if e.key == key
+                    list.push(out, e.raw)
+    out
+
+// `key` once, at the end, unless it is there already.
+fn push_key_once(var xs: [Str], key: Str)
+    for k in xs
+        if k == key
+            return
+    list.push(xs, key)
+
+// The line a write to this section would land on: one past the last
+// thing in it.  The document's own end when the section is not there.
+fn section_end_line(doc: IniDocument, name: Str) -> Int
+    var last = 0
+    for s in doc.sections
+        if s.name == name
+            last = s.line
+            for e in s.entries
+                last = e.line
+    if last > 0
+        return last + 1
+    document_end_line(doc)
+
+// One past the last line the document knows about.
+fn document_end_line(doc: IniDocument) -> Int
+    var last = 0
+    for s in doc.sections
+        if s.line > last
+            last = s.line
+        for e in s.entries
+            if e.line > last
+                last = e.line
+    if last > 0
+        return last + 1
+    1
+
+// `base` with `over`'s entries laid over it: each key the later
+// document has takes the earlier one's place, and keeps the later
+// document's spelling of it.
+fn merged_section(base_s: IniSection, over_s: IniSection) -> IniSection
+    var entries: [IniEntry] = []
+    for e in base_s.entries
+        match entry_with(over_s.entries, e.key)
+            Some(w) =>
+                entries = list.push(entries, w)
+            None    =>
+                entries = list.push(entries, e)
+    for e in over_s.entries
+        if entry_index(base_s.entries, e.key) < 0
+            entries = list.push(entries, e)
+    rebuilt_section(base_s, entries)
+
 // The name `[DEFAULT]` has, unless the caller renames it.
 //
 // A constant rather than a literal because a program writing a
@@ -48,19 +244,23 @@ pub struct IniEntry
     // The key as it was written.  Not lowercased: configparser
     // lowercases option names by default and this package does not,
     // because a round trip that changes a key is not a round trip.
-    // `iniread.configparser_compatible()` is the other behaviour.
+    // `iniread.configparser()` is the other behaviour.
     key: Str
-    // The value as written, with the surrounding whitespace stripped
-    // and a line continuation already joined.  Still holds `%(x)s` and
-    // `${a:b}` if it had them.
+    // The value as written, with a line continuation already joined.
+    // The surrounding whitespace is stripped unless the dialect turns
+    // `trim_values` off, in which case it is part of the value.  Still
+    // holds `%(x)s` and `${a:b}` if it had them.
     raw: Str
     // The comment lines written directly above this entry, in order,
-    // without their prefix character.  Empty when there were none.
+    // VERBATIM: the prefix character and the whitespace after it are
+    // part of what is kept, because a rewrite has to reproduce the
+    // file's bytes and two comments in one file may use different
+    // prefixes.  Empty when there were none.
     comments_above: [Str]
-    // The comment written after the value on the same line, without
-    // its prefix character.  `None` when there was none — which is not
-    // the same as an empty one, because `key = v ;` and `key = v` are
-    // different bytes.
+    // The comment written after the value on the same line, verbatim
+    // with its prefix character.  `None` when there was none — which
+    // is not the same as an empty one, because `key = v ;` and
+    // `key = v` are different bytes.
     comment_after: ?Str
     // Which delimiter the line used: `61` for `=`, `58` for `:`.  Kept
     // so a rewrite does not convert a file from one to the other.
@@ -110,7 +310,7 @@ pub struct IniDocument
 //     println("${list.len(inidoc.empty().sections)}")
 // ```
 pub fn empty() -> IniDocument []
-    todo("ini-nv.inidoc.empty")
+    empty_with(DEFAULT_SECTION)
 
 // An empty document that treats `name` as its fallback section.
 //
@@ -126,7 +326,8 @@ pub fn empty() -> IniDocument []
 //     println(inidoc.empty_with("").default_section)
 // ```
 pub fn empty_with(name: Str) -> IniDocument []
-    todo("ini-nv.inidoc.empty_with")
+    IniDocument { sections: no_sections(), trailing_comments: no_comments(),
+                  default_section: name }
 
 // The section names, in the order they were written, the default
 // section included if it is present.
@@ -139,7 +340,10 @@ pub fn empty_with(name: Str) -> IniDocument []
 //     println("${list.len(inidoc.section_names(inidoc.empty()))}")
 // ```
 pub fn section_names(doc: IniDocument) -> [Str] []
-    todo("ini-nv.inidoc.section_names")
+    var out: [Str] = []
+    for s in doc.sections
+        list.push(out, s.name)
+    out
 
 // One section by name, or `None`.
 //
@@ -152,7 +356,7 @@ pub fn section_names(doc: IniDocument) -> [Str] []
 //         None    => println("no such section")
 // ```
 pub fn section(doc: IniDocument, name: Str) -> ?IniSection []
-    todo("ini-nv.inidoc.section")
+    section_with(doc.sections, name)
 
 // Whether the document has a section with this name.
 //
@@ -164,7 +368,7 @@ pub fn section(doc: IniDocument, name: Str) -> ?IniSection []
 //     println("${shown}")
 // ```
 pub fn has_section(doc: IniDocument, name: Str) -> Bool []
-    todo("ini-nv.inidoc.has_section")
+    section_index(doc, name) >= 0
 
 // The keys of a section, in order, WITH the default section's keys
 // that it does not shadow.
@@ -182,7 +386,18 @@ pub fn has_section(doc: IniDocument, name: Str) -> Bool []
 //     println("${shown}")
 // ```
 pub fn keys(doc: IniDocument, section_name: Str) -> [Str] []
-    todo("ini-nv.inidoc.keys")
+    var out: [Str] = []
+    for s in doc.sections
+        if s.name == section_name
+            for e in s.entries
+                push_key_once(var out, e.key)
+    let fallback = doc.default_section
+    if fallback != "" and fallback != section_name
+        for s in doc.sections
+            if s.name == fallback
+                for e in s.entries
+                    push_key_once(var out, e.key)
+    out
 
 // The keys a section itself declares, in order, with no fallback.
 //
@@ -195,7 +410,12 @@ pub fn keys(doc: IniDocument, section_name: Str) -> [Str] []
 //     println("${shown}")
 // ```
 pub fn local_keys(doc: IniDocument, section_name: Str) -> [Str] []
-    todo("ini-nv.inidoc.local_keys")
+    var out: [Str] = []
+    for s in doc.sections
+        if s.name == section_name
+            for e in s.entries
+                push_key_once(var out, e.key)
+    out
 
 // One raw value, falling back to the default section.
 //
@@ -211,7 +431,14 @@ pub fn local_keys(doc: IniDocument, section_name: Str) -> [Str] []
 //     println(inidoc.get(inidoc.empty(), "web", "host") ?? "unset")
 // ```
 pub fn get(doc: IniDocument, section_name: Str, key: Str) -> ?Str []
-    todo("ini-nv.inidoc.get")
+    match list.first(raw_values(doc, section_name, key))
+        Some(v) =>
+            return Some(v)
+        None    => ()
+    let fallback = doc.default_section
+    if fallback == "" or fallback == section_name
+        return None
+    list.first(raw_values(doc, fallback, key))
 
 // One raw value from this section only, with no fallback.
 //
@@ -226,7 +453,7 @@ pub fn get(doc: IniDocument, section_name: Str, key: Str) -> ?Str []
 //     println(inidoc.get_local(inidoc.empty(), "web", "host") ?? "unset")
 // ```
 pub fn get_local(doc: IniDocument, section_name: Str, key: Str) -> ?Str []
-    todo("ini-nv.inidoc.get_local")
+    list.first(raw_values(doc, section_name, key))
 
 // Every value a key has in a section, in order.
 //
@@ -244,7 +471,13 @@ pub fn get_local(doc: IniDocument, section_name: Str, key: Str) -> ?Str []
 //     println("${list.len(all)}")
 // ```
 pub fn get_all(doc: IniDocument, section_name: Str, key: Str) -> [Str] []
-    todo("ini-nv.inidoc.get_all")
+    let local = raw_values(doc, section_name, key)
+    if list.len(local) > 0
+        return local
+    let fallback = doc.default_section
+    if fallback == "" or fallback == section_name
+        return local
+    raw_values(doc, fallback, key)
 
 // One entry, with its trivia, from this section only.
 //
@@ -260,7 +493,7 @@ pub fn get_all(doc: IniDocument, section_name: Str, key: Str) -> [Str] []
 //         None    => println("unset")
 // ```
 pub fn entry(doc: IniDocument, section_name: Str, key: Str) -> ?IniEntry []
-    todo("ini-nv.inidoc.entry")
+    entry_of(doc, section_name, key)
 
 // Whether a key resolves in a section, fallback included.
 //
@@ -272,7 +505,7 @@ pub fn entry(doc: IniDocument, section_name: Str, key: Str) -> ?IniEntry []
 //     println("${shown}")
 // ```
 pub fn has_key(doc: IniDocument, section_name: Str, key: Str) -> Bool []
-    todo("ini-nv.inidoc.has_key")
+    get(doc, section_name, key) != None
 
 // Set a key's value, keeping everything else about it.
 //
@@ -291,7 +524,7 @@ pub fn has_key(doc: IniDocument, section_name: Str, key: Str) -> Bool []
 //     println(inidoc.get(doc, "web", "port") ?? "unset")
 // ```
 pub fn set(doc: IniDocument, section_name: Str, key: Str, value: Str) -> IniDocument []
-    todo("ini-nv.inidoc.set")
+    with_value(doc, section_name, key, value, None)
 
 // Set a key and the comment lines above it in one call.
 //
@@ -308,7 +541,7 @@ pub fn set(doc: IniDocument, section_name: Str, key: Str, value: Str) -> IniDocu
 // ```
 pub fn set_with_comment(doc: IniDocument, section_name: Str, key: Str, value: Str,
                         comments: [Str]) -> IniDocument []
-    todo("ini-nv.inidoc.set_with_comment")
+    with_value(doc, section_name, key, value, Some(comments))
 
 // Remove a key from a section, with the comments that belonged to it.
 //
@@ -325,7 +558,13 @@ pub fn set_with_comment(doc: IniDocument, section_name: Str, key: Str, value: St
 //     println("${shown}")
 // ```
 pub fn remove(doc: IniDocument, section_name: Str, key: Str) -> IniDocument []
-    todo("ini-nv.inidoc.remove")
+    var sections: [IniSection] = []
+    for s in doc.sections
+        if s.name == section_name
+            sections = list.push(sections, without_entry(s, key))
+        else
+            sections = list.push(sections, s)
+    rebuilt(doc, sections)
 
 // Add an empty section, or answer the document unchanged if it exists.
 //
@@ -338,7 +577,14 @@ pub fn remove(doc: IniDocument, section_name: Str, key: Str) -> IniDocument []
 //     println("${list.len(doc.sections)}")
 // ```
 pub fn add_section(doc: IniDocument, name: Str) -> IniDocument []
-    todo("ini-nv.inidoc.add_section")
+    if section_index(doc, name) >= 0
+        return doc
+    var sections = list.clone(doc.sections)
+    let fresh = IniSection { name: name, entries: no_entries(),
+                             comments_above: no_comments(), comment_after: None,
+                             line: 0 }
+    sections = list.push(sections, fresh)
+    rebuilt(doc, sections)
 
 // Remove a section and everything in it.
 //
@@ -351,7 +597,12 @@ pub fn add_section(doc: IniDocument, name: Str) -> IniDocument []
 //     println("${shown}")
 // ```
 pub fn remove_section(doc: IniDocument, name: Str) -> IniDocument []
-    todo("ini-nv.inidoc.remove_section")
+    var sections: [IniSection] = []
+    for s in doc.sections
+        if s.name == name
+            continue
+        sections = list.push(sections, s)
+    rebuilt(doc, sections)
 
 // Rename a section, keeping its entries and its position.
 //
@@ -364,7 +615,16 @@ pub fn remove_section(doc: IniDocument, name: Str) -> IniDocument []
 //     println("${shown}")
 // ```
 pub fn rename_section(doc: IniDocument, from: Str, to: Str) -> IniDocument []
-    todo("ini-nv.inidoc.rename_section")
+    var sections: [IniSection] = []
+    for s in doc.sections
+        if s.name == from
+            let renamed = IniSection { name: to, entries: s.entries,
+                                       comments_above: s.comments_above,
+                                       comment_after: s.comment_after, line: s.line }
+            sections = list.push(sections, renamed)
+        else
+            sections = list.push(sections, s)
+    rebuilt(doc, sections)
 
 // A second document's sections and keys laid over this one.
 //
@@ -387,7 +647,15 @@ pub fn rename_section(doc: IniDocument, from: Str, to: Str) -> IniDocument []
 //     println(inidoc.get(inidoc.overlay(base, over), "web", "port") ?? "")
 // ```
 pub fn overlay(base: IniDocument, over: IniDocument) -> IniDocument []
-    todo("ini-nv.inidoc.overlay")
+    var sections = list.clone(base.sections)
+    for s in over.sections
+        let idx = section_index_in(sections, s.name)
+        if idx < 0
+            sections = list.push(sections, s)
+        else
+            let b = section_with(sections, s.name) ?? s
+            sections[idx] = merged_section(b, s)
+    rebuilt(base, sections)
 
 // The fault a caller would get for a key that is not there.
 //
@@ -403,4 +671,6 @@ pub fn overlay(base: IniDocument, over: IniDocument) -> IniDocument []
 //     println("${f.line}")
 // ```
 pub fn missing_key_fault(doc: IniDocument, section_name: Str, key: Str) -> inierror.IniFault []
-    todo("ini-nv.inidoc.missing_key_fault")
+    // `key` is what the caller has in its hand; the fault is only the
+    // place, so nothing here reads it.
+    inierror.fault(IniUnknownReference, section_end_line(doc, section_name), 1)

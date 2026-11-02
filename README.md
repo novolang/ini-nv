@@ -10,12 +10,6 @@ with its comments and its order intact, and converts a document into
 [config-core-nv](https://novo-lang.org/packages/config-core-nv)'s value
 tree.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What it is
 
 A **section** is a `[name]` header and the lines under it. An **entry**
@@ -105,10 +99,10 @@ fn main() [io]
             println(iniwrite.render(next, iniwrite.standard()))
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a `not implemented:
-ini-nv.<module>.<fn>` panic. The tests are the specification the
-implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The tests are the
+specification this implementation was written to satisfy, and the
+vectors in them are configparser's own documented examples rather than
+this package's idea of what INI is.
 
 ## What the package contains
 
@@ -252,7 +246,8 @@ makes.** It answers a table of sections, each a table of keys.
 
 ```bash
 novo test --isolate tests/iniread_tests.nv   # 8 tests: the dialects and the parse
-novo test --isolate tests/inicfg_tests.nv    # 8 tests: the config tree
+novo test --isolate tests/inicfg_tests.nv    # 8 tests: interpolation, the writer, the config tree
+novo test --isolate tests/ini_edge_tests.nv  # 17 tests: the edges those two leave
 ```
 
 The vectors are configparser's own documented examples: the
@@ -267,38 +262,11 @@ that configparser lowercases a key and this package's own dialect does
 not, that all four duplicate policies do what they say, that a repeated
 key becomes a list in the config tree, that a parsed document renders
 back to its own text, that a reference chain resolves, and that a cycle
-is reported as a cycle.
-
-The tests compile today and fail at run, each on the `not implemented`
-panic that is its body. That is the expected state of an interface
-release. They turn green one at a time as bodies land.
-
-## Implementation status
-
-Nothing is implemented, apart from the three constants. Every function
-here is declared with its signature and its effect row, and every body
-is a `todo()`.
-
-| Item | Implemented |
-| --- | --- |
-| `inidoc.DEFAULT_SECTION`, `inicfg.CONFIG_DEPTH`, `iniinterp.INTERPOLATION_DEPTH_LIMIT` | yes (they are constants) |
-| `inierror.fault`, `.kind_name`, `.message` | no |
-| `inidoc.empty`, `.empty_with` | no |
-| `inidoc.section_names`, `.section`, `.has_section` | no |
-| `inidoc.keys`, `.local_keys`, `.get`, `.get_local`, `.get_all` | no |
-| `inidoc.entry`, `.has_key`, `.missing_key_fault` | no |
-| `inidoc.set`, `.set_with_comment`, `.remove` | no |
-| `inidoc.add_section`, `.remove_section`, `.rename_section`, `.overlay` | no |
-| `iniread.defaults`, `.configparser`, `.rust_ini` | no |
-| `iniread.parse`, `.read`, `.classify` | no |
-| `iniread.is_section_name`, `.is_key` | no |
-| `iniinterp.style_name`, `.value`, `.expand`, `.expand_document` | no |
-| `iniinterp.references`, `.has_references`, `.escape`, `.check` | no |
-| `iniwrite.standard`, `.compact`, `.windows` | no |
-| `iniwrite.round_trip`, `.render`, `.render_into`, `.render_section` | no |
-| `iniwrite.check`, `.rendered_len` | no |
-| `inicfg.defaults_name`, `.to_config`, `.to_config_typed` | no |
-| `inicfg.section_to_config`, `.from_config`, `.is_writable` | no |
+is reported as a cycle. `tests/ini_edge_tests.nv` adds the edges: the
+line a malformed file failed on, a value whose trailing space is part
+of it, the three trees that have no INI spelling, a header that
+re-opens a section already handed to the document, and the writer
+refusing every shape it could not read back.
 
 ## Licence
 

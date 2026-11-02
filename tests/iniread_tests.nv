@@ -1,8 +1,8 @@
 // iniread_tests.nv — the API suite for the reader, the dialects and
 // the document.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: ini-nv.<module>.<fn>`.
+// GREEN: the bodies under `src/` are written, and every assertion here
+// is one the implementation is written to satisfy.
 //
 // THE CASES ARE configparser's OWN DOCUMENTED EXAMPLES.  The Python
 // standard library's `configparser` page opens with an `ssh_config`-
@@ -67,7 +67,7 @@ fn test_the_opening_example_reads_the_way_the_page_says() [io]
 
     test.case("a section name with dots is one name and not a path")
     test.assert(inidoc.has_section(doc, "forge.example"))
-    test.assert(inidoc.has_section(doc, "forge") == false)
+    test.assert(not inidoc.has_section(doc, "forge"))
 
 @test
 fn test_both_delimiters_and_both_comment_characters() [io]
@@ -191,7 +191,7 @@ fn test_the_lines_that_have_no_reading_under_any_policy() [io]
 fn test_the_three_dialects_differ_where_the_page_says_they_do() [io]
     test.case("configparser lowercases option names and this package does not")
     test.assert(iniread.configparser().lowercase_keys)
-    test.assert(iniread.defaults().lowercase_keys == false)
+    test.assert(not iniread.defaults().lowercase_keys)
     let cp = parsed("[p]\nUser = hg\n", iniread.configparser())
     test.assert(inidoc.get(cp, "p", "user") == Some("hg"))
     let kept = parsed("[p]\nUser = hg\n", iniread.defaults())
@@ -204,7 +204,7 @@ fn test_the_three_dialects_differ_where_the_page_says_they_do() [io]
     test.case("a section name is case-sensitive in all three")
     let doc = parsed("[Web]\na = 1\n", iniread.defaults())
     test.assert(inidoc.has_section(doc, "Web"))
-    test.assert(inidoc.has_section(doc, "web") == false)
+    test.assert(not inidoc.has_section(doc, "web"))
 
 @test
 fn test_one_line_can_be_classified_without_a_document() [io]
@@ -233,9 +233,9 @@ fn test_one_line_can_be_classified_without_a_document() [io]
 
     test.case("what may be written as a name, and what may not")
     test.assert(iniread.is_section_name("web", iniread.defaults()))
-    test.assert(iniread.is_section_name("a]b", iniread.defaults()) == false)
+    test.assert(not iniread.is_section_name("a]b", iniread.defaults()))
     test.assert(iniread.is_key("port", iniread.defaults()))
-    test.assert(iniread.is_key("a=b", iniread.defaults()) == false)
+    test.assert(not iniread.is_key("a=b", iniread.defaults()))
 
 @test
 fn test_the_fault_vocabulary_is_stable() [io]

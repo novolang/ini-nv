@@ -1,8 +1,8 @@
 // inicfg_tests.nv — the API suite for interpolation, the round-trip
 // writer, and the conversion `config-nv` makes one call to.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: ini-nv.<module>.<fn>`.
+// GREEN: the bodies under `src/` are written, and every assertion here
+// is one the implementation is written to satisfy.
 //
 // THE INTERPOLATION CASES ARE configparser's OWN, from the two
 // examples its page gives for `BasicInterpolation` and
@@ -136,8 +136,8 @@ fn test_interpolation_is_a_step_and_not_something_a_read_does() [io]
 
     test.case("the cheap check in front of the expensive call")
     test.assert(iniinterp.has_references("%(a)s", IniInterpBasic))
-    test.assert(iniinterp.has_references("plain", IniInterpBasic) == false)
-    test.assert(iniinterp.has_references("%(a)s", IniInterpNone) == false)
+    test.assert(not iniinterp.has_references("plain", IniInterpBasic))
+    test.assert(not iniinterp.has_references("%(a)s", IniInterpNone))
 
     test.case("expand takes text that is not in the document at all")
     match iniinterp.expand(doc, "Paths", "%(home_dir)s/log", IniInterpBasic)
@@ -211,13 +211,13 @@ fn test_editing_keeps_what_was_not_edited() [io]
 
     test.case("removing a key takes the comment that was about it")
     let removed = inidoc.remove(doc, "web", "timeout")
-    test.assert(inidoc.has_key(removed, "web", "timeout") == false)
+    test.assert(not inidoc.has_key(removed, "web", "timeout"))
     test.assert(iniwrite.round_trip(removed) == "[web]\nport = 80\n")
 
     test.case("sections can be added, renamed and removed")
     let renamed = inidoc.rename_section(doc, "web", "http")
     test.assert(inidoc.get(renamed, "http", "port") == Some("80"))
-    test.assert(inidoc.has_section(inidoc.remove_section(doc, "web"), "web") == false)
+    test.assert(not inidoc.has_section(inidoc.remove_section(doc, "web"), "web"))
     test.assert(list.len(inidoc.add_section(doc, "db").sections) == 2)
 
     test.case("overlay is two files of one format, not a layered merge")

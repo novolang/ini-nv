@@ -1,0 +1,791 @@
+// ini_edge_tests.nv — the edges the other two suites do not reach.
+//
+// The three claims this file carries, each of them a place an INI
+// implementation is usually wrong:
+//
+//   A MALFORMED FILE NAMES THE LINE IT FAILED ON.  The kind alone is
+//   half an answer; a person editing a 400-line file needs the number,
+//   so the assertions here pin both, for an unclosed header and for a
+//   line with no separator in it.
+//
+//   A VALUE SURVIVES BEING WRITTEN AND READ BACK.  The two API suites
+//   round-trip a file; this one round-trips the values that a naive
+//   writer eats — one ending in a space, one holding `#`, one holding
+//   `;`, one that runs over a line — and asserts the dialect that CAN
+//   carry them does, through `round_trip` and through a second `read`.
+//
+//   A TREE THAT HAS NO INI SPELLING IS REFUSED BY NAME.  Three trees
+//   cannot be written as INI, and `inicfg.from_config` says which one
+//   the caller handed it rather than writing something that reads back
+//   differently.
+
+use std.bytes
+use std.list
+use std.test
+use cfgvalue
+use inidoc
+use inierror
+use iniread
+use iniinterp
+use iniwrite
+use iniwrite.{ IniStyle }
+use inicfg
+
+// The document, or a failed assertion.  Every parse below starts here.
+fn parsed(text: Str, options: iniread.IniOptions) -> inidoc.IniDocument [io]
+    match iniread.parse(text, options)
+        Ok(doc) => doc
+        Err(_)  =>
+            test.assert(false)
+            inidoc.empty()
+
+// Every kind, so that the vocabulary can be walked rather than
+// spot-checked.
+fn all_kinds() -> [inierror.IniFaultKind]
+    [IniMissingDelimiter, IniUnterminatedSection, IniEmptySectionName,
+     IniEmptyKey, IniKeyBeforeSection, IniContinuationWithoutKey,
+     IniDuplicateKey, IniDuplicateSection, IniBadInterpolationSyntax,
+     IniUnknownReference, IniInterpolationCycle, IniBadReference,
+     IniTreeTooDeep, IniListHoldsCompound, IniScalarAtRoot,
+     IniKeyNotWritable, IniValueNotWritable]
+
+@test
+fn test_a_malformed_file_names_the_line_it_failed_on() [io]
+    test.case("an unclosed header, on the line it opened on")
+    match iniread.parse("[p]\nq = 1\n[unclosed\nr = 2\n", iniread.defaults())
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(f.kind == IniUnterminatedSection)
+            test.assert(f.line == 3)
+            test.assert(str.contains(inierror.message(f), "line 3"))
+
+    test.case("and the first line is line 1, not line 0")
+    match iniread.parse("[unclosed\n", iniread.defaults())
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(f.kind == IniUnterminatedSection)
+            test.assert(f.line == 1)
+
+    test.case("a line with no separator, on the line it was written on")
+    match iniread.parse("[web]\nport = 80\nnot a key and not a value\n", iniread.defaults())
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(f.kind == IniMissingDelimiter)
+            test.assert(f.line == 3)
+            test.assert(str.contains(inierror.message(f), "line 3"))
+
+    test.case("a colon is a separator only where the dialect says so")
+    let dns = parsed("[p]\nurl: http://x\n", iniread.defaults())
+    test.assert(inidoc.get(dns, "p", "url") == Some("http://x"))
+    var equals_only = iniread.defaults()
+    equals_only.delimiters = [61]
+    match iniread.parse("[p]\nurl: http://x\n", equals_only)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(f.kind == IniMissingDelimiter)
+            test.assert(f.line == 2)
+
+@test
+fn test_a_value_survives_being_written_and_read_back() [io]
+    // The dialect that can carry a space at either end of a value is
+    // the one with trimming off; every other one would eat it, which
+    // is what the last case below asserts.
+    var exact = iniread.defaults()
+    exact.trim_values = false
+
+    test.case("a trailing space is a value and not padding")
+    let padded = "[p]\npad = x \n"
+    let doc = parsed(padded, exact)
+    test.assert(inidoc.get(doc, "p", "pad") == Some(" x "))
+    test.assert(iniwrite.round_trip(doc) == padded)
+    test.assert(inidoc.get(parsed(iniwrite.round_trip(doc), exact), "p", "pad") == Some(" x "))
+    test.assert(inidoc.get(parsed(padded, iniread.defaults()), "p", "pad") == Some("x"))
+
+    test.case("a leading space is one too")
+    let led = "[p]\npad =   x\n"
+    let roomy = parsed(led, exact)
+    test.assert(inidoc.get(roomy, "p", "pad") == Some("   x"))
+    test.assert(iniwrite.round_trip(roomy) == led)
+
+    test.case("a value holds '#' and ';' where the dialect says they are ordinary")
+    let both = "[p]\nhash = a#b\nsemi = a;b\n"
+    let kept = parsed(both, iniread.defaults())
+    test.assert(inidoc.get(kept, "p", "hash") == Some("a#b"))
+    test.assert(inidoc.get(kept, "p", "semi") == Some("a;b"))
+    test.assert(iniwrite.round_trip(kept) == both)
+    let again = parsed(iniwrite.round_trip(kept), iniread.defaults())
+    test.assert(inidoc.get(again, "p", "hash") == Some("a#b"))
+    test.assert(inidoc.get(again, "p", "semi") == Some("a;b"))
+
+    test.case("and rust-ini takes the ';' out of the value, with the space before it")
+    let unit = parsed("[p]\nhost = localhost ; loopback\n", iniread.rust_ini())
+    test.assert(inidoc.get(unit, "p", "host") == Some("localhost"))
+    test.assert(inidoc.entry(unit, "p", "host")?.comment_after == Some(" ; loopback"))
+    test.assert(iniwrite.round_trip(unit) == "[p]\nhost = localhost ; loopback\n")
+
+    test.case("a value that runs over a line comes back whole")
+    let multi = "[p]\nnote = first\n    second\n"
+    let over = parsed(multi, iniread.defaults())
+    test.assert(inidoc.get(over, "p", "note") == Some("first\nsecond"))
+    test.assert(iniwrite.round_trip(over) == multi)
+    test.assert(inidoc.get(parsed(iniwrite.round_trip(over), iniread.defaults()), "p", "note") == Some("first\nsecond"))
+
+    test.case("the dialect that trims refuses to write what it would lose")
+    match iniwrite.check(doc, iniread.defaults())
+        None    => test.assert(false)
+        Some(f) => test.assert(f.kind == IniValueNotWritable)
+
+@test
+fn test_the_writer_refuses_a_document_it_cannot_spell() [io]
+    let options = iniread.defaults()
+
+    test.case("a section name holding a bracket would close early")
+    test.assert(iniwrite.check(inidoc.set(inidoc.empty(), "a]b", "k", "v"), options)?.kind == Some(IniUnterminatedSection))
+
+    test.case("and a section with no name is one nothing can ask for")
+    test.assert(iniwrite.check(inidoc.set(inidoc.empty(), "", "k", "v"), options)?.kind == Some(IniEmptySectionName))
+
+    test.case("a key holding a delimiter would read back as another key")
+    test.assert(iniwrite.check(inidoc.set(inidoc.empty(), "s", "a=b", "v"), options)?.kind == Some(IniKeyNotWritable))
+
+    test.case("a key starting with a comment character would read back as no key")
+    test.assert(iniwrite.check(inidoc.set(inidoc.empty(), "s", "#k", "v"), options)?.kind == Some(IniKeyNotWritable))
+
+    test.case("a key with nothing before the delimiter is not a key")
+    test.assert(iniwrite.check(inidoc.set(inidoc.empty(), "s", "", "v"), options)?.kind == Some(IniEmptyKey))
+
+    test.case("a newline in a value needs continuations to write")
+    var flat = iniread.defaults()
+    flat.continuations = false
+    let wrapped = inidoc.set(inidoc.empty(), "s", "k", "a\nb")
+    test.assert(iniwrite.check(wrapped, flat)?.kind == Some(IniValueNotWritable))
+
+    test.case("an empty value needs a dialect that accepts one")
+    var strict = iniread.defaults()
+    strict.allow_empty_values = false
+    test.assert(iniwrite.check(inidoc.set(inidoc.empty(), "s", "k", ""), strict)?.kind == Some(IniValueNotWritable))
+
+    test.case("edge whitespace needs a dialect that keeps it")
+    let padded = inidoc.set(inidoc.empty(), "s", "k", " v ")
+    test.assert(iniwrite.check(padded, options)?.kind == Some(IniValueNotWritable))
+    var exact = iniread.defaults()
+    exact.trim_values = false
+    test.assert(iniwrite.check(padded, exact) == None)
+
+    test.case("an inline comment character would cut the value in half")
+    let cut = inidoc.set(inidoc.empty(), "s", "k", "a ;b")
+    test.assert(iniwrite.check(cut, iniread.rust_ini())?.kind == Some(IniValueNotWritable))
+    test.assert(iniwrite.check(cut, options) == None)
+
+    test.case("something that renders is not refused")
+    test.assert(iniwrite.check(inidoc.set(inidoc.empty(), "s", "k", "v"), options) == None)
+
+@test
+fn test_a_document_renders_in_a_style_and_into_a_buffer() [io]
+    let doc = inidoc.set(inidoc.empty(), "web", "port", "8080")
+
+    test.case("the two conventional spellings, and a style for each")
+    test.assert(iniwrite.render(doc, iniwrite.standard()) == "[web]\nport = 8080\n")
+    test.assert(iniwrite.render(doc, iniwrite.compact()) == "[web]\nport=8080\n")
+
+    test.case("and a Windows file keeps its endings")
+    test.assert(iniwrite.render(doc, iniwrite.windows()) == "[web]\r\nport = 8080\r\n")
+
+    test.case("render_into appends exactly what render answers")
+    let rendered = iniwrite.render(doc, iniwrite.standard())
+    test.assert(iniwrite.render_into([], doc, iniwrite.standard()) == bytes.to_byte_list(bytes.from_str(rendered)))
+
+    test.case("and rendered_len said how many bytes that would be")
+    test.assert(iniwrite.rendered_len(doc, iniwrite.standard()) == str.len(rendered))
+    test.assert(iniwrite.rendered_len(doc, iniwrite.windows()) == str.len(iniwrite.render(doc, iniwrite.windows())))
+
+    test.case("a document with nothing in it is no text at all")
+    test.assert(iniwrite.render(inidoc.empty(), iniwrite.standard()) == "")
+    test.assert(iniwrite.rendered_len(inidoc.empty(), iniwrite.standard()) == 0)
+
+    test.case("one section on its own, and its own trivia with it")
+    let two = inidoc.set(doc, "db", "url", "x")
+    match inidoc.section(two, "web")
+        None    => test.assert(false)
+        Some(s) => test.assert(iniwrite.render_section(s, iniwrite.compact()) == "[web]\nport=8080\n")
+    match inidoc.section(two, "db")
+        None    => test.assert(false)
+        Some(s) => test.assert(iniwrite.render_section(s, iniwrite.standard()) == "[db]\nurl = x\n")
+    test.assert(inidoc.section(two, "nope") == None)
+
+@test
+fn test_a_comment_is_written_with_the_prefix_it_arrived_with() [io]
+    test.case("a comment a caller wrote gets the style's prefix and a space")
+    let explained = inidoc.set_with_comment(inidoc.empty(), "web", "port", "8080",
+                                            ["the port the listener binds"])
+    test.assert(iniwrite.render(explained, iniwrite.standard()) ==
+                "[web]\n# the port the listener binds\nport = 8080\n")
+
+    test.case("a comment read from a file is written back as it was")
+    let file = parsed("# kept exactly\n[web]\n; and this one\nport = 8080\n", iniread.defaults())
+    test.assert(iniwrite.round_trip(file) == "# kept exactly\n[web]\n; and this one\nport = 8080\n")
+
+    test.case("the style's prefix is what a generated comment gets")
+    test.assert(iniwrite.render(explained, iniwrite.compact()) ==
+                "[web]\n# the port the listener binds\nport=8080\n")
+
+@test
+fn test_sections_are_separated_and_the_fallback_comes_first() [io]
+    let doc = inidoc.set(inidoc.set(inidoc.empty(), "web", "port", "8080"), "DEFAULT", "t", "45")
+
+    test.case("the fallback is written where a reader will see it first")
+    test.assert(iniwrite.render(doc, iniwrite.standard()) == "[DEFAULT]\nt = 45\n\n[web]\nport = 8080\n")
+
+    test.case("a style can ask for no separator at all")
+    test.assert(iniwrite.render(doc, iniwrite.compact()) == "[DEFAULT]\nt=45\n[web]\nport=8080\n")
+
+    test.case("and a document a caller built has no order to reproduce but its own")
+    test.assert(iniwrite.round_trip(doc) == "[web]\nport = 8080\n[DEFAULT]\nt = 45\n")
+
+@test
+fn test_editing_a_document_keeps_what_it_should() [io]
+    let text = "[web]\n# the listener\nport = 8080  # chosen\nhost = localhost\n"
+    let doc = parsed(text, iniread.defaults())
+
+    test.case("a changed value keeps the comment that explains it")
+    let changed = inidoc.set(doc, "web", "port", "80")
+    test.assert(inidoc.get(changed, "web", "port") == Some("80"))
+    test.assert(list.len(inidoc.entry(changed, "web", "port")?.comments_above ?? []) == 1)
+    test.assert(list.get(inidoc.entry(changed, "web", "port")?.comments_above ?? [], 0, "") == "# the listener")
+    test.assert(inidoc.entry(changed, "web", "port")?.delimiter == Some(61))
+
+    test.case("a removed key takes its explanation with it")
+    let gone = inidoc.remove(doc, "web", "host")
+    test.assert(not inidoc.has_key(gone, "web", "host"))
+    test.assert(list.len(inidoc.entry(gone, "web", "port")?.comments_above ?? []) == 1)
+
+    test.case("a section can be added, renamed and removed")
+    let more = inidoc.add_section(doc, "db")
+    test.assert(inidoc.has_section(more, "db"))
+    test.assert(list.len(inidoc.section_names(more)) == 2)
+    test.assert(inidoc.add_section(more, "db") == more)
+    let moved = inidoc.rename_section(more, "db", "store")
+    test.assert(inidoc.has_section(moved, "store"))
+    test.assert(inidoc.get(inidoc.set(moved, "store", "url", "x"), "store", "url") == Some("x"))
+    test.assert(list.len(inidoc.section_names(inidoc.remove_section(moved, "db"))) == 2)
+
+    test.case("a second document laid over the first: later wins, per key")
+    let base = parsed("[web]\nport = 80\nhost = a\n", iniread.defaults())
+    let over = parsed("[web]\nport = 8080\n", iniread.defaults())
+    let merged = inidoc.overlay(base, over)
+    test.assert(inidoc.get(merged, "web", "port") == Some("8080"))
+    test.assert(inidoc.get(merged, "web", "host") == Some("a"))
+    test.assert(list.len(inidoc.section_names(merged)) == 1)
+
+    test.case("and a key that is not there has a fault pointing at the section's end")
+    let f = inidoc.missing_key_fault(doc, "web", "nope")
+    test.assert(f.kind == IniUnknownReference)
+    test.assert(f.line == 5)
+
+@test
+fn test_a_repeated_key_is_read_through_get_all() [io]
+    var keep_all = iniread.defaults()
+    keep_all.duplicate_keys = IniDupKeepAll
+    let doc = parsed("[u]\nAfter = a\nAfter = b\n", keep_all)
+
+    test.case("get answers the first and get_all answers every one")
+    test.assert(inidoc.get(doc, "u", "After") == Some("a"))
+    let every = inidoc.get_all(doc, "u", "After")
+    test.assert(list.len(every) == 2)
+    test.assert(list.get(every, 0) == "a")
+    test.assert(list.get(every, 1) == "b")
+
+    test.case("and the document is one entry, because the key was written once")
+    test.assert(list.len(inidoc.keys(doc, "u")) == 1)
+
+@test
+fn test_a_line_can_be_classified_under_each_dialect() [io]
+    test.case("blank, comment and section")
+    match iniread.classify("   ", iniread.defaults())
+        IniBlankLine => test.assert(true)
+        _            => test.assert(false)
+    match iniread.classify("  ; a note", iniread.defaults())
+        IniCommentLine(text) => test.assert(text == " a note")
+        _                    => test.assert(false)
+    match iniread.classify("  [ web ]  ", iniread.defaults())
+        IniSectionLine(name, comment) =>
+            test.assert(name == "web")
+            test.assert(comment == None)
+        _                             => test.assert(false)
+
+    test.case("an entry, and the inline comment rust-ini takes from it")
+    match iniread.classify("port = 8080", iniread.defaults())
+        IniEntryLine(key, value, comment, delimiter) =>
+            test.assert(key == "port")
+            test.assert(value == "8080")
+            test.assert(comment == None)
+            test.assert(delimiter == 61)
+        _                                            => test.assert(false)
+    match iniread.classify("host = localhost ; loopback", iniread.rust_ini())
+        IniEntryLine(key, value, comment, _) =>
+            test.assert(key == "host")
+            test.assert(value == "localhost")
+            test.assert(comment == Some(" ; loopback"))
+        _                                    => test.assert(false)
+
+    test.case("an indented line with nothing else on it is a continuation")
+    match iniread.classify("    beta", iniread.defaults())
+        IniContinuationLine(text) => test.assert(text == "    beta")
+        _                         => test.assert(false)
+
+    test.case("a bare key under the dialect that takes one")
+    var bare = iniread.defaults()
+    bare.allow_no_value = true
+    match iniread.classify("flag", bare)
+        IniEntryLine(key, value, _, delimiter) =>
+            test.assert(key == "flag")
+            test.assert(value == "")
+            test.assert(delimiter == 0)
+        _                                      => test.assert(false)
+
+@test
+fn test_the_fault_vocabulary_has_a_line_for_every_kind() [io]
+    test.case("every kind has a name, and no two share one")
+    var names: [Str] = []
+    for k in all_kinds()
+        let n = inierror.kind_name(k)
+        test.assert(n != "")
+        test.assert(not list.contains(names, n))
+        names = list.push(names, n)
+    test.assert(list.len(names) == 17)
+
+    test.case("a fault with a line says so, and one without does not invent one")
+    for k in all_kinds()
+        let on_line_7 = inierror.message(inierror.fault(k, 7, 1))
+        test.assert(str.contains(on_line_7, "line 7"))
+        test.assert(str.contains(on_line_7, inierror.kind_name(k)))
+        test.assert(not str.contains(inierror.message(inierror.fault(k, 0, 1)), "line 0"))
+
+    test.case("a column past the first is named")
+    let placed = inierror.message(inierror.fault(IniEmptyKey, 14, 3))
+    test.assert(str.contains(placed, "line 14, column 3"))
+
+    test.case("the Error impl's one-liner is the free function's sentence")
+    let f = inierror.fault(IniEmptyKey, 7, 1)
+    test.assert(f.message() == inierror.message(f))
+    test.assert(inierror.fault(IniEmptyKey, 0, 1).message()
+                == inierror.message(inierror.fault(IniEmptyKey, 0, 1)))
+
+@test
+fn test_a_tree_that_has_no_ini_spelling_is_refused_by_name() [io]
+    test.case("a scalar where a section belongs")
+    let scalar_root = cfgvalue.table([cfgvalue.pair("port", cfgvalue.str_value("80"))])
+    test.assert(not inicfg.is_writable(scalar_root))
+    match inicfg.from_config(scalar_root)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == IniScalarAtRoot)
+
+    test.case("a table where a value belongs")
+    let deep = cfgvalue.table([cfgvalue.pair("web",
+                   cfgvalue.table([cfgvalue.pair("tls",
+                       cfgvalue.table([cfgvalue.pair("on", cfgvalue.bool_value(true))]))]))])
+    test.assert(not inicfg.is_writable(deep))
+    match inicfg.from_config(deep)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == IniTreeTooDeep)
+
+    test.case("a list holding something other than a scalar")
+    let compound = cfgvalue.table([cfgvalue.pair("web",
+                        cfgvalue.table([cfgvalue.pair("hosts",
+                            cfgvalue.list_of([cfgvalue.str_value("a"),
+                                              cfgvalue.empty_table()]))]))])
+    test.assert(not inicfg.is_writable(compound))
+    match inicfg.from_config(compound)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == IniListHoldsCompound)
+
+    test.case("and a tree that has one")
+    test.assert(inicfg.is_writable(cfgvalue.empty_table()))
+    match inicfg.from_config(cfgvalue.empty_table())
+        Ok(doc) => test.assert(list.len(doc.sections) == 0)
+        Err(_)  => test.assert(false)
+
+@test
+fn test_a_tree_and_a_document_go_back_and_forth() [io]
+    let repeated = cfgvalue.table([cfgvalue.pair("u", cfgvalue.table([
+                       cfgvalue.pair("After", cfgvalue.list_of([cfgvalue.str_value("a"),
+                                                                cfgvalue.str_value("b")])),
+                       cfgvalue.pair("note", cfgvalue.null_value())]))])
+
+    test.case("a list becomes the repeated key it stands for, a null an empty value")
+    match inicfg.from_config(repeated)
+        Err(_)  => test.assert(false)
+        Ok(doc) =>
+            test.assert(iniwrite.render(doc, iniwrite.standard()) == "[u]\nAfter = a\nAfter = b\nnote = \n")
+
+            test.case("and reading it back under the keeping dialect gives the list again")
+            var keep_all = iniread.defaults()
+            keep_all.duplicate_keys = IniDupKeepAll
+            match iniread.parse(iniwrite.render(doc, iniwrite.standard()), keep_all)
+                Err(_)    => test.assert(false)
+                Ok(again) =>
+                    match inicfg.to_config(again, IniInterpNone, IniDefaultsAsSection)
+                        Err(_) => test.assert(false)
+                        Ok(v)  =>
+                            match cfgvalue.field(v, "u")
+                                None    => test.assert(false)
+                                Some(u) =>
+                                    match cfgvalue.field(u, "After")
+                                        None    => test.assert(false)
+                                        Some(a) =>
+                                            match a
+                                                CfgList(items) => test.assert(list.len(items) == 2)
+                                                _              => test.assert(false)
+
+@test
+fn test_the_conversion_edges_the_api_suite_does_not_reach() [io]
+    let doc = parsed("[DEFAULT]\nt = 45\n[web]\nport = 8080\n", iniread.defaults())
+
+    test.case("flattened copies the fallback in behind the section's own keys")
+    match inicfg.to_config(doc, IniInterpNone, IniDefaultsFlattened)
+        Err(_) => test.assert(false)
+        Ok(v)  =>
+            match cfgvalue.field(v, "web")
+                None    => test.assert(false)
+                Some(w) =>
+                    test.assert(cfgvalue.len_of(w) == 2)
+                    test.assert(list.get(cfgvalue.keys_of(w), 0) == "port")
+                    test.assert(list.get(cfgvalue.keys_of(w), 1) == "t")
+
+    test.case("a section's own key is never displaced by the fallback's")
+    let shadowed = parsed("[DEFAULT]\nport = 80\n[web]\nport = 8080\n", iniread.defaults())
+    match inicfg.to_config(shadowed, IniInterpNone, IniDefaultsFlattened)
+        Err(_) => test.assert(false)
+        Ok(v)  =>
+            match cfgvalue.field(v, "web")
+                None    => test.assert(false)
+                Some(w) =>
+                    match cfgvalue.field(w, "port")
+                        None    => test.assert(false)
+                        Some(p) => test.assert(cfgvalue.kind_of(p) == KindStr)
+
+    test.case("a section nobody asked for is not the caller's problem")
+    let other = parsed("[mine]\na = 1\n[theirs]\nb = %(nope)s\n", iniread.defaults())
+    match inicfg.section_to_config(other, "mine", IniInterpBasic)
+        Err(_) => test.assert(false)
+        Ok(v)  => test.assert(cfgvalue.len_of(v) == 1)
+    match inicfg.section_to_config(other, "theirs", IniInterpBasic)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == IniUnknownReference)
+    match inicfg.section_to_config(other, "absent", IniInterpNone)
+        Err(_) => test.assert(false)
+        Ok(v)  => test.assert(cfgvalue.len_of(v) == 0)
+
+    test.case("typed reads config-core-nv's rule and not a second one of ours")
+    match inicfg.to_config_typed(doc, IniInterpNone, IniDefaultsAsSection)
+        Err(_) => test.assert(false)
+        Ok(v)  =>
+            match cfgvalue.field(v, "DEFAULT")
+                None    => test.assert(false)
+                Some(d) =>
+                    match cfgvalue.field(d, "t")
+                        None    => test.assert(false)
+                        Some(t) => test.assert(cfgvalue.kind_of(t) == KindInt)
+
+    test.case("a policy has a name for each arm")
+    test.assert(inicfg.defaults_name(IniDefaultsAsSection) == "as-section")
+    test.assert(inicfg.defaults_name(IniDefaultsFlattened) == "flattened")
+    test.assert(inicfg.defaults_name(IniDefaultsDropped) == "dropped")
+
+    test.case("a fallback policy on a document that has no fallback section")
+    let absent = parsed("[web]\nhost = localhost\n", iniread.defaults())
+    match inicfg.to_config(absent, IniInterpNone, IniDefaultsFlattened)
+        Err(_) => test.assert(false)
+        Ok(v)  =>
+            test.assert(cfgvalue.len_of(v) == 1)
+            test.assert(list.get(cfgvalue.keys_of(v), 0, "") == "web")
+    match inicfg.to_config(absent, IniInterpNone, IniDefaultsDropped)
+        Err(_) => test.assert(false)
+        Ok(v)  => test.assert(cfgvalue.len_of(v) == 1)
+
+    test.case("a value at the root is the same refusal the writer's check makes")
+    let just_a_value = cfgvalue.str_value("80")
+    test.assert(not inicfg.is_writable(just_a_value))
+    match inicfg.from_config(just_a_value)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == IniScalarAtRoot)
+
+@test
+fn test_interpolation_edges_the_api_suite_does_not_reach() [io]
+    let doc = parsed("[p]\nroot = /srv\ndata = %(root)s/d\nplain = a%%b\n", iniread.defaults())
+
+    test.case("the escape and the reference are different things")
+    test.assert(iniinterp.has_references("%(root)s", IniInterpBasic))
+    test.assert(not iniinterp.has_references("a%%b", IniInterpBasic))
+    test.assert(not iniinterp.has_references("%(root)s", IniInterpNone))
+    test.assert(list.len(iniinterp.references("%(a)s/%%/%(b)s", IniInterpBasic)) == 2)
+
+    test.case("a malformed reference is not a reference at all")
+    test.assert(list.len(iniinterp.references("%(nope", IniInterpBasic)) == 0)
+    test.assert(list.len(iniinterp.references("\${nope", IniInterpExtended)) == 0)
+    test.assert(list.len(iniinterp.references("\${a:b:c}", IniInterpExtended)) == 0)
+    test.assert(list.len(iniinterp.references("\$\$PATH", IniInterpExtended)) == 0)
+
+    test.case("an unescaped percent under the basic style is a syntax fault")
+    match iniinterp.expand(doc, "p", "a%%b", IniInterpBasic)
+        Ok(text) => test.assert(text == "a%b")
+        Err(_)   => test.assert(false)
+    match iniinterp.expand(doc, "p", "100% done", IniInterpBasic)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == IniBadInterpolationSyntax)
+    match iniinterp.expand(doc, "p", "100% done", IniInterpNone)
+        Ok(text) => test.assert(text == "100% done")
+        Err(_)   => test.assert(false)
+
+    test.case("expand_document leaves every raw value expanded in place")
+    match iniinterp.expand_document(doc, IniInterpBasic)
+        Err(_)       => test.assert(false)
+        Ok(expanded) =>
+            test.assert(inidoc.get(expanded, "p", "data") == Some("/srv/d"))
+            test.assert(inidoc.get(expanded, "p", "plain") == Some("a%b"))
+            test.assert(inidoc.get(doc, "p", "data") == Some("%(root)s/d"))
+    test.case("a document that resolves has nothing to answer for")
+    test.assert(list.len(iniinterp.check(doc, IniInterpBasic)) == 0)
+    test.assert(list.len(iniinterp.check(doc, IniInterpNone)) == 0)
+
+    test.case("check answers every fault, not only the first")
+    // Every other document in the suites holds at most one dangling
+    // reference, so a `check` that stopped at the first would answer the
+    // same length everywhere else.  Two faults are what the claim
+    // "in one pass" actually needs.
+    let two_bad = parsed("[p]\na = %(nope)s\nb = %(alsonope)s\n", iniread.defaults())
+    test.assert(list.len(iniinterp.check(two_bad, IniInterpBasic)) == 2)
+
+    test.case("a reference with no section of its own lands in the fallback")
+    let inherited = parsed("[DEFAULT]\nroot = /srv\n[web]\ndata = %(root)s/d\n",
+                           iniread.defaults())
+    match iniinterp.value(inherited, "web", "data", IniInterpBasic)
+        Ok(v)  => test.assert(v == Some("/srv/d"))
+        Err(_) => test.assert(false)
+
+    test.case("a chain longer than the limit is a cycle like any other")
+    var text = "[p]\nk0 = x\n"
+    var i = 1
+    while i <= 12
+        let prev = i - 1
+        text = "${text}k${i} = %(k${prev})s\n"
+        i = i + 1
+    let long = parsed(text, iniread.defaults())
+    match iniinterp.value(long, "p", "k12", IniInterpBasic)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(f.kind == IniInterpolationCycle)
+
+    test.case("a cycle is named at the value that closed the loop")
+    // The depth limit answers the same KIND for a loop it never sees, so
+    // the kind alone does not pin this.  The line is the half of the
+    // claim a chain check removed from the implementation leaves free.
+    let looped = parsed("[p]\na = %(b)s\nb = %(a)s\n", iniread.defaults())
+    match iniinterp.value(looped, "p", "a", IniInterpBasic)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(f.kind == IniInterpolationCycle)
+            test.assert(f.line == 3)
+
+    test.case("under the extended style a doubled dollar is a dollar")
+    match iniinterp.expand(inherited, "web", "\$\$PATH", IniInterpExtended)
+        Ok(v)  => test.assert(v == "\$PATH")
+        Err(_) => test.assert(false)
+    match iniinterp.expand(inherited, "web", "\$PATH", IniInterpExtended)
+        Err(f) => test.assert(f.kind == IniBadInterpolationSyntax)
+        Ok(_)  => test.assert(false)
+    match iniinterp.expand(inherited, "web", "\${nope", IniInterpExtended)
+        Err(f) => test.assert(f.kind == IniBadInterpolationSyntax)
+        Ok(_)  => test.assert(false)
+
+    test.case("a reference to a name that is not there faults where it is written")
+    let dangling = parsed("[p]\na = \${nope}\n", iniread.defaults())
+    match iniinterp.value(dangling, "p", "a", IniInterpExtended)
+        Err(f) => test.assert(f.kind == IniUnknownReference)
+        Ok(_)  => test.assert(false)
+    match iniinterp.expand_document(dangling, IniInterpExtended)
+        Err(f) => test.assert(f.kind == IniUnknownReference)
+        Ok(_)  => test.assert(false)
+
+    test.case("a reference that names its section carries it and its length")
+    let refs = iniinterp.references("\${a:b}", IniInterpExtended)
+    test.assert(list.len(refs) == 1)
+    for r in refs
+        test.assert(r.section == "a")
+        test.assert(r.key == "b")
+        test.assert(r.at == 0)
+        test.assert(r.length == 6)
+
+@test
+fn test_the_parser_edges_the_api_suite_leaves() [io]
+    test.case("a file with windows endings loses the carriage return")
+    let crlf = parsed("[a]\r\nx = 1\r\n", iniread.defaults())
+    test.assert(inidoc.get(crlf, "a", "x") == Some("1"))
+    test.assert(list.get(inidoc.section_names(crlf), 0, "") == "a")
+
+    test.case("a file whose last line has no terminator reads like one that has")
+    let bare = parsed("[a]\nx = 1", iniread.defaults())
+    test.assert(inidoc.get(bare, "a", "x") == Some("1"))
+
+    test.case("a line with no delimiter at all, where the dialect refuses one")
+    match iniread.classify("nodelim", iniread.defaults())
+        IniEntryLine(key, value, comment, delimiter) =>
+            test.assert(key == "nodelim")
+            test.assert(value == "")
+            test.assert(comment == None)
+            test.assert(delimiter == 0)
+        _                                            => test.assert(false)
+
+    test.case("the two predicates the writer asks before it spells a line")
+    test.assert(not iniread.is_section_name("a\nb", iniread.defaults()))
+    test.assert(not iniread.is_key("", iniread.defaults()))
+    test.assert(not iniread.is_key("a\nb", iniread.defaults()))
+    test.assert(iniread.is_key("a b", iniread.defaults()))
+
+    test.case("a dialect that refuses an empty value refuses it at the line")
+    var strict = iniread.defaults()
+    strict.allow_empty_values = false
+    match iniread.parse("[p]\nk =\n", strict)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            test.assert(f.kind == IniValueNotWritable)
+            test.assert(f.line == 2)
+
+    test.case("with trimming off, the whitespace around a value is the value's")
+    var raw = iniread.defaults()
+    raw.trim_values = false
+    raw.inline_comment_prefixes = [59]
+    let kept = parsed("[p]\nhost = localhost ; loop\n", raw)
+    test.assert(inidoc.get(kept, "p", "host") == Some(" localhost "))
+
+    test.case("with trimming off, a continuation keeps its indentation")
+    let folded = parsed("[p]\na = 1\n    more\n", raw)
+    test.assert(inidoc.get(folded, "p", "a") == Some(" 1\n    more"))
+
+    test.case("a repeated header continues the section that stands")
+    var first_wins = iniread.defaults()
+    first_wins.duplicate_sections = IniDupFirstWins
+    let merged = parsed("[p]\nx = 1\n[p]\ny = 2\n", first_wins)
+    test.assert(list.len(inidoc.section_names(merged)) == 1)
+    test.assert(inidoc.get(merged, "p", "x") == Some("1"))
+    test.assert(inidoc.get(merged, "p", "y") == Some("2"))
+
+    test.case("first-wins drops the later value rather than hiding it from get")
+    // `get` answers the FIRST value either way, so it cannot tell a
+    // dropped occurrence from a kept one; `get_all` and the round trip
+    // are what the policy actually decides.
+    var first_key = iniread.defaults()
+    first_key.duplicate_keys = IniDupFirstWins
+    let once = parsed("[p]\na = 1\na = 2\n", first_key)
+    let once_all = inidoc.get_all(once, "p", "a")
+    test.assert(list.len(once_all) == 1)
+    test.assert(list.get(once_all, 0, "") == "1")
+    test.assert(iniwrite.round_trip(once) == "[p]\na = 1\n")
+
+    test.case("keep-all starts the second section where it was written")
+    var keep_all = iniread.rust_ini()
+    keep_all.duplicate_sections = IniDupKeepAll
+    let twice = parsed("[p]\na = 1\n[p]\na = 2\n", keep_all)
+    test.assert(list.len(inidoc.section_names(twice)) == 2)
+    test.assert(inidoc.get_all(twice, "p", "a") == ["1", "2"])
+
+    test.case("a header that closes the question and another that re-opens it")
+    // The one before this re-opens the section it is still standing in,
+    // which the parser answers from what it is holding.  Here the header
+    // re-opens a section already handed over to the document, so the
+    // entries have to be read back out of it.
+    let reopened = parsed("[p]\nx = 1\n[q]\ny = 2\n[p]\nz = 3\n", first_wins)
+    test.assert(list.len(inidoc.section_names(reopened)) == 2)
+    test.assert(list.get(inidoc.section_names(reopened), 0, "") == "p")
+    test.assert(inidoc.get(reopened, "p", "x") == Some("1"))
+    test.assert(inidoc.get(reopened, "p", "z") == Some("3"))
+    test.assert(inidoc.get(reopened, "q", "y") == Some("2"))
+
+    test.case("text after a header that is not a comment is not kept")
+    let tail = parsed("[p] junk\nx = 1\n", iniread.defaults())
+    test.assert(inidoc.get(tail, "p", "x") == Some("1"))
+    match inidoc.section(tail, "p")
+        Some(s) => test.assert(s.comment_after == None)
+        None    => test.assert(false)
+    // Not the identity for such a file, which is why it is written down
+    // in the changelog rather than left for a consumer to discover.
+    test.assert(iniwrite.round_trip(tail) == "[p]\nx = 1\n")
+
+@test
+fn test_the_document_edges_the_api_suite_leaves() [io]
+    let doc = parsed("[web]\nhost = localhost\nport = 8080\n\n[db]\nhost = db1\n",
+                     iniread.defaults())
+
+    test.case("a removal leaves the sections it does not name alone")
+    let without = inidoc.remove(doc, "web", "port")
+    test.assert(inidoc.has_key(without, "web", "host"))
+    test.assert(not inidoc.has_key(without, "web", "port"))
+    test.assert(inidoc.get(without, "db", "host") == Some("db1"))
+
+    test.case("an overlay grows a section and starts one the base lacks")
+    let over = parsed("[cache]\nsize = 10\n\n[web]\nport = 9090\nscheme = https\n",
+                      iniread.defaults())
+    let joined = inidoc.overlay(doc, over)
+    test.assert(inidoc.get(joined, "cache", "size") == Some("10"))
+    test.assert(inidoc.get(joined, "web", "port") == Some("9090"))
+    test.assert(inidoc.get(joined, "web", "scheme") == Some("https"))
+    test.assert(inidoc.get(joined, "web", "host") == Some("localhost"))
+    test.assert(inidoc.get(joined, "db", "host") == Some("db1"))
+
+    test.case("a key set WITH comments keeps them, and the writer spells them")
+    let noted = inidoc.set_with_comment(doc, "web", "host", "localhost",
+                                        [" a spaced note", "# a prefixed one"])
+    let text = iniwrite.render(noted, iniwrite.standard())
+    test.assert(str.contains(text, "# a spaced note"))
+    test.assert(str.contains(text, "# a prefixed one"))
+
+    test.case("get and get_all fall back, and answer none when nothing does")
+    let inherited = parsed("[DEFAULT]\nroot = /srv\n[web]\nhost = localhost\n",
+                           iniread.defaults())
+    test.assert(inidoc.get(inherited, "web", "root") == Some("/srv"))
+    test.assert(inidoc.get_all(inherited, "web", "root") == ["/srv"])
+    let lone = inidoc.empty_with("")
+    test.assert(inidoc.get(lone, "web", "root") == None)
+    test.assert(list.len(inidoc.get_all(lone, "web", "root")) == 0)
+    let same = inidoc.empty_with("web")
+    test.assert(inidoc.get(same, "web", "root") == None)
+
+    test.case("a fault for a key no section has names the line after the end")
+    let f = inidoc.missing_key_fault(doc, "nope", "k")
+    test.assert(f.kind == IniUnknownReference)
+    test.assert(f.line == 7)
+
+    test.case("a document with nothing in it has one line, and it is the first")
+    let nothing = inidoc.missing_key_fault(inidoc.empty(), "nope", "k")
+    test.assert(nothing.line == 1)
+
+@test
+fn test_the_writer_edges_the_api_suite_leaves() [io]
+    let text = "[web] ; the front end\nhost = localhost\n# the end of the file\n"
+    let doc = parsed(text, iniread.defaults())
+
+    test.case("a header's own comment and a trailing one both survive")
+    test.assert(iniwrite.round_trip(doc) == text)
+    test.assert(str.starts_with(iniwrite.render(doc, iniwrite.standard()),
+                                "[web] ; the front end\n"))
+    let held = match inidoc.section(doc, "web")
+        Some(one) => iniwrite.render_section(one, iniwrite.standard())
+        None      => ""
+    test.assert(str.starts_with(held, "[web] ; the front end\n"))
+
+    test.case("a style that wants no fallback first writes it where it stands")
+    let flat = IniStyle { delimiter: 61, spaces_around_delimiter: true,
+                          comment_prefix: 35, blank_before_section: true,
+                          default_section_first: false, newline: "\n" }
+    let two = parsed("[web]\nhost = localhost\n\n[DEFAULT]\nroot = /srv\n",
+                     iniread.defaults())
+    test.assert(str.starts_with(iniwrite.render(two, flat), "[web]"))
+
+    test.case("a document with no fallback section has none to move")
+    let none = parsed("[web]\nhost = localhost\n", iniread.rust_ini())
+    test.assert(str.starts_with(iniwrite.render(none, iniwrite.standard()), "[web]"))
+
+    test.case("a value that would read back as a comment is refused")
+    let sharp = inidoc.set(inidoc.empty(), "p", "k", ";x")
+    match iniwrite.check(sharp, iniread.rust_ini())
+        Some(f) => test.assert(f.kind == IniValueNotWritable)
+        None    => test.assert(false)
