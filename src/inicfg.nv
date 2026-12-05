@@ -68,13 +68,6 @@ fn first_fault(bad: [inierror.IniFault]) -> ?inierror.IniFault
         return Some(f)
     None
 
-// Whether a key is already declared in a list of entries.
-fn declares(entries: [IniEntry], key: Str) -> Bool
-    for e in entries
-        if e.key == key
-            return true
-    false
-
 // The sections that go into the tree, with the fallback resolved the
 // way the policy asks for.
 //
@@ -87,28 +80,41 @@ fn declares(entries: [IniEntry], key: Str) -> Bool
 // a section still resolves against `[DEFAULT]` under `Dropped`, because
 // that is configparser's rule and this policy is about the tree, not
 // about what a `%(name)s` means.
-fn tree_sections(doc: IniDocument, policy: IniDefaults) -> [IniSection]
+//
+// The entries copied from the fallback count against `limits.max_items`
+// in all, and past it the answer is `IniTooManyItems`: a document of a
+// few thousand sections and a few thousand fallback keys would
+// otherwise become a tree of millions of entries.
+fn tree_sections(doc: IniDocument, policy: IniDefaults,
+                 limits: iniinterp.IniLimits) -> Result<[IniSection], inierror.IniFault>
     if policy == IniDefaultsAsSection or doc.default_section == ""
-        return doc.sections[:]
+        return Ok(doc.sections[:])
     match inidoc.section(doc, doc.default_section)
-        None           => doc.sections[:]
+        None           => Ok(doc.sections[:])
         Some(fallback) =>
             var out: [IniSection] = []
+            var copied = 0
             for s in doc.sections
                 if s.name == doc.default_section
                     continue
                 if policy == IniDefaultsDropped
                     list.push(out, s)
                     continue
+                var declared: HashMap<Str, Bool> = HashMap.new()
+                for e in s.entries
+                    declared.set(e.key, true)
                 var entries: [IniEntry] = list.clone(s.entries)
                 for e in fallback.entries
-                    if not declares(s.entries, e.key)
+                    if not declared.has(e.key)
+                        copied = copied + 1
+                        if copied > limits.max_items
+                            return Err(inierror.fault(IniTooManyItems, s.line, 1))
                         list.push(entries, e)
                 list.push(out, IniSection { name: s.name, entries: entries,
                                             comments_above: s.comments_above,
                                             comment_after: s.comment_after,
                                             line: s.line })
-            out
+            Ok(out)
 
 // One value as text: a null is the empty value INI can write and the
 // only thing `infer_scalar` reads back as anything like it.
@@ -131,27 +137,39 @@ fn value_of(text: Str, typed: Bool) -> cfgvalue.ConfigValue
 // `section` is the name references resolve in, which for a flattened
 // key is the section it was copied INTO and not the one it was written
 // in.
-fn section_pairs(doc: IniDocument, section: Str, entries: [IniEntry],
+//
+// `x` is the document prepared once for every section, so each value is
+// expanded once.  The entries of one key are found through `next`, which
+// links each entry to the next of the same key, so a section costs time
+// in proportion to its entries.
+fn section_pairs(var x: iniinterp.IniExpander, section: Str, entries: [IniEntry],
                  style: iniinterp.IniInterpolation,
                  typed: Bool) -> Result<[cfgvalue.ConfigPair], inierror.IniFault>
+    let n = list.len(entries)
+    var firsts: [Int] = []
+    var next: [Int] = []
+    var last_of: HashMap<Str, Int> = HashMap.new()
+    for i in 0..n
+        list.push(next, -1)
+        let k = entries[i].key
+        match last_of.get(k)
+            Some(j) =>
+                next[j] = i
+            None    => list.push(firsts, i)
+        last_of.set(k, i)
     var out: [cfgvalue.ConfigPair] = no_pairs()
-    var done: [Str] = no_texts()
-    for e in entries
-        if list.contains(done, e.key)
-            continue
-        list.push(done, e.key)
+    for first in firsts
         var vals: [cfgvalue.ConfigValue] = no_values()
-        for f in entries
-            if f.key == e.key
-                match iniinterp.expand(doc, section, f.raw, style)
-                    Err(fault) =>
-                        return Err(fault)
-                    Ok(text)   => list.push(vals, value_of(text, typed))
+        var i = first
+        while i >= 0
+            let text = iniinterp.expand_prepared(var x, section, entries[i].raw, style)!
+            list.push(vals, value_of(text, typed))
+            i = next[i]
         let v = if list.len(vals) == 1
             list.get(vals, 0, cfgvalue.null_value())
         else
             cfgvalue.list_of(vals)
-        list.push(out, cfgvalue.pair(e.key, v))
+        list.push(out, cfgvalue.pair(entries[first].key, v))
     Ok(out)
 
 // One entry built rather than read: no comment, no recorded delimiter
@@ -219,15 +237,16 @@ fn tree_fault(v: cfgvalue.ConfigValue) -> ?inierror.IniFault
     None
 
 // The tree, with `typed` choosing how a scalar is read.
-fn build(doc: IniDocument, style: iniinterp.IniInterpolation, policy: IniDefaults,
-         typed: Bool) -> Result<cfgvalue.ConfigValue, inierror.IniFault>
-    match first_fault(iniinterp.check(doc, style))
+fn build(doc: IniDocument, style: iniinterp.IniInterpolation, policy: IniDefaults, typed: Bool,
+         limits: iniinterp.IniLimits) -> Result<cfgvalue.ConfigValue, inierror.IniFault>
+    match first_fault(iniinterp.check_with(doc, style, limits))
         Some(f) =>
             return Err(f)
         None    => ()
+    var x = iniinterp.prepare(doc, limits)
     var pairs: [cfgvalue.ConfigPair] = no_pairs()
-    for s in tree_sections(doc, policy)
-        match section_pairs(doc, s.name, s.entries, style, typed)
+    for s in tree_sections(doc, policy, limits)!
+        match section_pairs(var x, s.name, s.entries, style, typed)
             // cov: skip — `iniinterp.check` above walks these same
             // entries with this same style, so a value it passed
             // cannot fail here; the arm is what a `Result` needs, not
@@ -309,7 +328,30 @@ pub fn defaults_name(policy: IniDefaults) -> Str []
 // ```
 pub fn to_config(doc: inidoc.IniDocument, style: iniinterp.IniInterpolation,
                  policy: IniDefaults) -> Result<cfgvalue.ConfigValue, inierror.IniFault> []
-    build(doc, style, policy, false)
+    build(doc, style, policy, false, iniinterp.IniLimits {  })
+
+// `to_config` within the bounds the caller names: those of the
+// expansion, and the number of entries `IniDefaultsFlattened` may copy
+// from the fallback section.
+//
+// ```novo
+// use cfgvalue
+// use inicfg
+// use iniinterp
+// use iniread
+//
+// fn main() [io]
+//     match iniread.read("[web]\nport = 8080\n")
+//         Err(_)  => println("did not parse")
+//         Ok(doc) =>
+//             match inicfg.to_config_with(doc, IniInterpNone, IniDefaultsFlattened, IniLimits { max_items: 100 })
+//                 Ok(v)  => println(cfgvalue.kind_name(cfgvalue.kind_of(v)))
+//                 Err(f) => println(f.message())
+// ```
+pub fn to_config_with(doc: inidoc.IniDocument, style: iniinterp.IniInterpolation,
+                      policy: IniDefaults,
+                      limits: iniinterp.IniLimits) -> Result<cfgvalue.ConfigValue, inierror.IniFault> []
+    build(doc, style, policy, false, limits)
 
 // The same tree, with each scalar read as a type.
 //
@@ -336,7 +378,28 @@ pub fn to_config(doc: inidoc.IniDocument, style: iniinterp.IniInterpolation,
 // ```
 pub fn to_config_typed(doc: inidoc.IniDocument, style: iniinterp.IniInterpolation,
                        policy: IniDefaults) -> Result<cfgvalue.ConfigValue, inierror.IniFault> []
-    build(doc, style, policy, true)
+    build(doc, style, policy, true, iniinterp.IniLimits {  })
+
+// `to_config_typed` within the bounds the caller names.
+//
+// ```novo
+// use cfgvalue
+// use inicfg
+// use iniinterp
+// use iniread
+//
+// fn main() [io]
+//     match iniread.read("[web]\nport = 8080\n")
+//         Err(_)  => println("did not parse")
+//         Ok(doc) =>
+//             match inicfg.to_config_typed_with(doc, IniInterpNone, IniDefaultsAsSection, IniLimits {  })
+//                 Ok(v)  => println(cfgvalue.kind_name(cfgvalue.kind_of(v)))
+//                 Err(f) => println(f.message())
+// ```
+pub fn to_config_typed_with(doc: inidoc.IniDocument, style: iniinterp.IniInterpolation,
+                            policy: IniDefaults,
+                            limits: iniinterp.IniLimits) -> Result<cfgvalue.ConfigValue, inierror.IniFault> []
+    build(doc, style, policy, true, limits)
 
 // One section as a table, for a caller that wants a single section
 // merged rather than the whole file.
@@ -363,7 +426,8 @@ pub fn section_to_config(doc: inidoc.IniDocument, section: Str,
         Some(s) =>
             // This section and nothing else, so that a fault in a
             // section nobody asked for is not this caller's problem.
-            match section_pairs(doc, s.name, s.entries, style, false)
+            var x = iniinterp.prepare(doc, iniinterp.IniLimits {  })
+            match section_pairs(var x, s.name, s.entries, style, false)
                 Err(f)    => Err(f)
                 Ok(pairs) => Ok(cfgvalue.table(pairs))
 

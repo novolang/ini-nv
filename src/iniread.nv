@@ -38,11 +38,6 @@ use inierror
 
 // ── The internals ────────────────────────────────────────────────────
 
-// A fresh entry list, for the section a line is about to open.
-fn no_entries() -> [IniEntry]
-    let none: [IniEntry] = []
-    none
-
 // A fresh comment list.
 fn no_comments() -> [Str]
     let none: [Str] = []
@@ -57,30 +52,6 @@ fn blank_entry() -> IniEntry
 // The entry at an index a scan produced.
 fn entry_from(entries: [IniEntry], i: Int) -> IniEntry
     list.get(entries, i, blank_entry())
-
-// The first index of this key, or -1.
-fn entry_index_of(entries: [IniEntry], key: Str) -> Int
-    var i = 0
-    for e in entries
-        if e.key == key
-            return i
-        i = i + 1
-    -1
-
-// The first index of this section name, or -1.
-fn section_at(sections: [IniSection], name: Str) -> Int
-    var i = 0
-    for s in sections
-        if s.name == name
-            return i
-        i = i + 1
-    -1
-
-// The section at an index a scan produced.
-fn section_from(sections: [IniSection], i: Int) -> IniSection
-    list.get(sections, i, IniSection { name: "", entries: no_entries(),
-                                       comments_above: no_comments(),
-                                       comment_after: None, line: 0 })
 
 // Whether a byte is one of a list of bytes.
 fn has_byte(xs: [Int], b: Int) -> Bool
@@ -184,19 +155,6 @@ fn line_end(text: Str, pos: Int, n: Int) -> Int
         Some(i) => i
         None    => n
 
-// Put the section the parser was building into the document: back where
-// it already stands when a header re-opened one, at the end otherwise.
-// A `var` list parameter is how a helper writes through to the caller's
-// list; the answer is not returned because there is nothing to answer.
-fn close_section(var sections: [IniSection], at: Int, name: Str, entries: [IniEntry], above: [Str],
-                 after: ?Str, head_line: Int)
-    let s = IniSection { name: name, entries: entries, comments_above: above,
-                         comment_after: after, line: head_line }
-    if at >= 0
-        sections[at] = s
-    else
-        list.push(sections, s)
-
 // What to do about the same key, or the same section, twice.
 //
 // Four answers because all four are somebody's default.  The policy is
@@ -274,10 +232,26 @@ pub struct IniOptions
     // implementation; here because a caller reading a file whose values
     // are fixed-width columns needs it off.
     var trim_values: Bool
+    // The longest key, or section name, in bytes.  Past it the read
+    // stops with `IniKeyTooLong`.
+    var max_key_bytes: Int = 4096
+    // The longest value in bytes, its continuation lines joined.  Past
+    // it the read stops with `IniValueTooLong`.
+    var max_str_bytes: Int = 16777216
+    // The most keys one section may hold, and the most sections one
+    // document may hold.  Past either the read stops with
+    // `IniTooManyItems`.
+    var max_items: Int = 1048576
+    // The longest document in bytes.  A longer one is refused with
+    // `IniDocumentTooLarge` before it is read.
+    var max_total_bytes: Int = 67108864
 
 // What this package would choose: both delimiters, both comment
 // characters, no inline comments, continuations on, keys preserved,
-// duplicates refused, `[DEFAULT]` as the fallback.
+// duplicates refused, `[DEFAULT]` as the fallback, and the size limits
+// at their defaults: keys of 4096 bytes, values of 16 MiB, 1,048,576
+// keys in a section and sections in a document, and documents of
+// 64 MiB.
 //
 // ```novo
 // use iniread
@@ -352,20 +326,38 @@ pub fn rust_ini() -> IniOptions []
 //         Ok(doc) => println(inidoc.get(doc, "web", "port") ?? "unset")
 // ```
 pub fn parse(text: Str, options: IniOptions) -> Result<inidoc.IniDocument, inierror.IniFault> []
-    var sections: [IniSection] = []
+    let n = str.len(text)
+    if n > options.max_total_bytes
+        return Err(inierror.fault(IniDocumentTooLarge, 1, 1))
+    // Every entry read, in the order read, and the sections as slots
+    // that own them.  An entry joins its slot's chain through `next`, so
+    // a section opened again under first-wins or last-wins takes new
+    // entries without anything being copied; the document is built from
+    // the chains once the text is read.
+    var all: [IniEntry] = []
+    var next: [Int] = []
+    var names: [Str] = []
+    var aboves: [[Str]] = []
+    var afters: [?Str] = []
+    var heads: [Int] = []
+    var firsts: [Int] = []
+    var lasts: [Int] = []
+    var counts: [Int] = []
+    // The slot of the first section of each name, and the entry of the
+    // first occurrence of each key of each slot.
+    var section_index: HashMap<Str, Int> = HashMap.new()
+    var key_index: HashMap<Str, Int> = HashMap.new()
     var pending: [Str] = []
-    var entries: [IniEntry] = []
-    var name = ""
-    var above: [Str] = []
-    var after: ?Str = None
-    var head_line = 0
-    var open = false
-    var at = -1
+    var cur = -1
     var last_entry = -1
     var last_indent = 0
+    // The lines of a value being continued, joined when something else
+    // follows it, and their length.
+    var joining = -1
+    var parts: [Str] = []
+    var joined_len = 0
     var pos = 0
     var line_no = 1
-    let n = str.len(text)
     while pos < n
         let eol = line_end(text, pos, n)
         var raw = str.slice(text, pos, eol)
@@ -385,20 +377,25 @@ pub fn parse(text: Str, options: IniOptions) -> Result<inidoc.IniDocument, inier
         let indent = indent_width(raw)
         if options.continuations and indent > 0
             if last_entry >= 0 and indent > last_indent
-                let prev = entry_from(entries, last_entry)
                 let more = if options.trim_values
                     str.trim(raw)
                 else
                     raw
-                entries[last_entry] = IniEntry { key: prev.key,
-                                                 raw: "${prev.raw}\n${more}",
-                                                 comments_above: prev.comments_above,
-                                                 comment_after: prev.comment_after,
-                                                 delimiter: prev.delimiter,
-                                                 line: prev.line }
+                if joining != last_entry
+                    join_value(var all, joining, parts)
+                    joining = last_entry
+                    parts = [entry_from(all, last_entry).raw]
+                    joined_len = str.len(parts[0])
+                list.push(parts, more)
+                joined_len = joined_len + 1 + str.len(more)
+                if joined_len > options.max_str_bytes
+                    return Err(inierror.fault(IniValueTooLong, ln, 1))
                 continue
             if delimiter_at(t, options) < 0 and not options.allow_no_value
                 return Err(inierror.fault(IniContinuationWithoutKey, ln, 1))
+        join_value(var all, joining, parts)
+        joining = -1
+        parts = []
         if first == 91
             let close = str.index(t, "]") ?? -1
             if close < 0
@@ -406,72 +403,52 @@ pub fn parse(text: Str, options: IniOptions) -> Result<inidoc.IniDocument, inier
             let sname = str.trim(str.slice(t, 1, close))
             if sname == ""
                 return Err(inierror.fault(IniEmptySectionName, ln, 1))
-            let tail = after_header(str.slice(t, close + 1, str.len(t)), options)
-            let seen = section_at(sections, sname)
-            let again = open and name == sname
-            if seen >= 0 or again
-                if options.duplicate_sections == IniDupRefuse
-                    return Err(inierror.fault(IniDuplicateSection, ln, 1))
-                if options.duplicate_sections != IniDupKeepAll
-                    // First-wins and last-wins agree on a SECTION: the
-                    // header of a name already there continues that
-                    // section rather than starting a second one of the
-                    // same name — which is the enum's own words for
-                    // last-wins, and for first-wins the later header is
-                    // dropped with its entries landing in the section
-                    // that stands.  What the later values do to the
-                    // earlier ones is `duplicate_keys`' business.
-                    if seen >= 0
-                        close_section(var sections, at, name, entries, above, after, head_line)
-                        let prev = section_from(sections, seen)
-                        name = prev.name
-                        entries = list.clone(prev.entries)
-                        above = list.clone(prev.comments_above)
-                        after = prev.comment_after
-                        head_line = prev.line
-                        at = seen
-                    last_entry = -1
-                    last_indent = indent
-                    continue
-                // keep all: this header starts a second section of that
-                // name, at the end, where it was written
-                if open
-                    close_section(var sections, at, name, entries, above, after, head_line)
-                entries = no_entries()
-                name = sname
-                above = pending
-                after = tail
-                head_line = ln
-                at = -1
-                open = true
-                pending = []
-                last_entry = -1
-                last_indent = indent
-                continue
-            if open
-                close_section(var sections, at, name, entries, above, after, head_line)
-            entries = no_entries()
-            name = sname
-            above = pending
-            after = tail
-            head_line = ln
-            at = -1
-            open = true
-            pending = []
+            if str.len(sname) > options.max_key_bytes
+                return Err(inierror.fault(IniKeyTooLong, ln, 1))
+            let seen = section_index.get(sname) ?? -1
             last_entry = -1
             last_indent = indent
+            if seen >= 0 and options.duplicate_sections == IniDupRefuse
+                return Err(inierror.fault(IniDuplicateSection, ln, 1))
+            if seen >= 0 and options.duplicate_sections != IniDupKeepAll
+                // First-wins and last-wins agree on a SECTION: the header
+                // of a name already there continues that section rather
+                // than starting a second one of the same name — which is
+                // the enum's own words for last-wins, and for first-wins
+                // the later header is dropped with its entries landing in
+                // the section that stands.  What the later values do to
+                // the earlier ones is `duplicate_keys`' business.
+                cur = seen
+                continue
+            // A new section, or under keep-all a second one of that name,
+            // at the end, where it was written.
+            if list.len(names) >= options.max_items
+                return Err(inierror.fault(IniTooManyItems, ln, 1))
+            if seen < 0
+                section_index.set(sname, list.len(names))
+            cur = list.len(names)
+            list.push(names, sname)
+            list.push(aboves, pending)
+            list.push(afters, after_header(str.slice(t, close + 1, str.len(t)), options))
+            list.push(heads, ln)
+            list.push(firsts, -1)
+            list.push(lasts, -1)
+            list.push(counts, 0)
+            pending = []
             continue
         // a key-value line, or the implicit section's first one
-        if not open
+        if cur < 0
             if options.implicit_section == ""
                 return Err(inierror.fault(IniKeyBeforeSection, ln, 1))
-            name = options.implicit_section
-            above = pending
-            after = None
-            head_line = 0
-            entries = no_entries()
-            at = -1
-            open = true
+            section_index.set(options.implicit_section, 0)
+            cur = 0
+            list.push(names, options.implicit_section)
+            list.push(aboves, pending)
+            list.push(afters, None)
+            list.push(heads, 0)
+            list.push(firsts, -1)
+            list.push(lasts, -1)
+            list.push(counts, 0)
             pending = []
             last_entry = -1
         let d = delimiter_at(t, options)
@@ -499,30 +476,65 @@ pub fn parse(text: Str, options: IniOptions) -> Result<inidoc.IniDocument, inier
             comment = note
             if value == "" and not options.allow_empty_values
                 return Err(inierror.fault(IniValueNotWritable, ln, 1))
+        if str.len(key) > options.max_key_bytes
+            return Err(inierror.fault(IniKeyTooLong, ln, 1))
+        if str.len(value) > options.max_str_bytes
+            return Err(inierror.fault(IniValueTooLong, ln, 1))
         if options.lowercase_keys
             key = str.lower(key)
         let e = IniEntry { key: key, raw: value, comments_above: pending,
                            comment_after: comment, delimiter: delim, line: ln }
         pending = []
-        let held = entry_index_of(entries, key)
+        let slot_key = "${cur}\n${key}"
+        let held = key_index.get(slot_key) ?? -1
         if held >= 0
             if options.duplicate_keys == IniDupRefuse
                 return Err(inierror.fault(IniDuplicateKey, ln, 1))
             if options.duplicate_keys == IniDupFirstWins
                 continue
             if options.duplicate_keys == IniDupLastWins
-                entries[held] = e
+                all[held] = e
                 last_entry = held
                 last_indent = indent
                 continue
-        entries = list.push(entries, e)
-        last_entry = list.len(entries) - 1
+        else
+            key_index.set(slot_key, list.len(all))
+        if counts[cur] >= options.max_items
+            return Err(inierror.fault(IniTooManyItems, ln, 1))
+        let here = list.len(all)
+        list.push(all, e)
+        list.push(next, -1)
+        if lasts[cur] < 0
+            firsts[cur] = here
+        else
+            next[lasts[cur]] = here
+        lasts[cur] = here
+        counts[cur] = counts[cur] + 1
+        last_entry = here
         last_indent = indent
-        continue
-    if open
-        close_section(var sections, at, name, entries, above, after, head_line)
+    join_value(var all, joining, parts)
+    var sections: [IniSection] = []
+    for k in 0..list.len(names)
+        var entries: [IniEntry] = []
+        var x = firsts[k]
+        while x >= 0
+            list.push(entries, all[x])
+            x = next[x]
+        list.push(sections, IniSection { name: names[k], entries: entries, comments_above: aboves[k],
+                                         comment_after: afters[k], line: heads[k] })
     Ok(IniDocument { sections: sections, trailing_comments: pending,
                      default_section: options.default_section })
+
+// Put a value's continuation lines into its entry, joined with line
+// feeds.  `at` is -1 when no value is being continued.
+fn join_value(var entries: [IniEntry], at: Int, parts: [Str])
+    if at < 0
+        return
+    let prev = entry_from(entries, at)
+    entries[at] = IniEntry { key: prev.key, raw: str.join(parts, "\n"),
+                             comments_above: prev.comments_above,
+                             comment_after: prev.comment_after,
+                             delimiter: prev.delimiter, line: prev.line }
 
 // Read with `defaults()`, for a caller who has no opinion.
 //

@@ -4,6 +4,46 @@ Every published version, newest first. This file is on the publish
 allow-list, so it travels with the package: it is the only thing a
 consumer deciding whether to upgrade can read.
 
+## 0.2.0 — 2026-12-05
+
+Reading, expanding and converting take time in proportion to the
+document, and each is bounded.  The minor version is for the new
+fault kinds, which an exhaustive `match` on `IniFaultKind` has to name,
+and for documents past a bound, which are now refused.  A document
+within the defaults reads, expands and converts to the same answer as
+in 0.1.0.
+
+- **The reader.**  `IniOptions` has four members with defaults:
+  `max_key_bytes` (4096) for a key or a section name, `max_str_bytes`
+  (16 MiB) for a value with its continuation lines, `max_items`
+  (1048576) for the keys of a section and the sections of a document,
+  and `max_total_bytes` (64 MiB) for the document.  A section and a key
+  are found in one step, a value's continuation lines are joined once,
+  and a section opened again under first-wins or last-wins takes its
+  new keys without being copied.
+- **The expansion.**  `IniLimits` bounds one call: `max_depth` (10, the
+  value of `INTERPOLATION_DEPTH_LIMIT`), `max_str_bytes` (16 MiB) for one
+  expanded value, and `max_total_bytes` (256 MiB) for the bytes the call
+  reads and writes.  `value_with`, `expand_with`, `expand_document_with`
+  and `check_with` take one, and the calls without `_with` use the
+  defaults.  A reference is looked up in one step, and a value is
+  expanded once per call and reused where the chain leaves room for its
+  depth.  `prepare` and `expand_prepared` let a caller expand many
+  values of one document at that cost.
+- **The conversion.**  `inicfg.to_config_with` and
+  `to_config_typed_with` take an `IniLimits`, whose `max_items`
+  (1048576) bounds the entries `IniDefaultsFlattened` copies from the
+  fallback section.  A repeated key is grouped in one pass.
+- **The document.**  `inidoc.keys`, `local_keys` and `overlay` take one
+  pass.
+- Five fault kinds name the bounds: `IniDocumentTooLarge`,
+  `IniKeyTooLong`, `IniValueTooLong`, `IniTooManyItems` and
+  `IniExpansionTooLarge`.
+- A section header's trailing comment is no longer held in memory when
+  the header continues a section already open.
+- `docs/security.md` lists each entry that reads text, its checks, and
+  the assessment of this release.
+
 ## 0.1.0 — 2026-10-11
 
 The first implementation of the interface published as 0.0.1.  Every

@@ -205,6 +205,18 @@ makes.** It answers a table of sections, each a table of keys.
     programs quote them in their own messages and tests.
 17. **Text is UTF-8.** novo-lang's `Str` is UTF-8, so a caller holding
     other bytes decodes them first.
+18. **Reading and expanding are bounded, and take time in proportion
+    to the document.** `IniOptions` bounds a key and a section name
+    (4096 bytes), a value (16 MiB), the keys of a section and the
+    sections of a document (1048576 each) and the document (64 MiB).
+    `IniLimits` bounds one expansion call: the depth of a chain (10),
+    one expanded value (16 MiB), the bytes the call reads and writes
+    (256 MiB), and the entries `IniDefaultsFlattened` copies (1048576).
+    Past one, the call answers a fault with the line, and the kinds
+    `document-too-large`, `key-too-long`, `value-too-long`,
+    `too-many-items` and `expansion-too-large` name which.
+    `docs/security.md` lists every entry, its checks and the
+    assessment.
 
 ## What is not included
 
@@ -248,6 +260,9 @@ makes.** It answers a table of sections, each a table of keys.
 novo test --isolate tests/iniread_tests.nv   # 8 tests: the dialects and the parse
 novo test --isolate tests/inicfg_tests.nv    # 8 tests: interpolation, the writer, the config tree
 novo test --isolate tests/ini_edge_tests.nv  # 17 tests: the edges those two leave
+novo test --isolate tests/limits_tests.nv    # every bound at its value and one past, expansions that multiply
+novo test --isolate tests/growth_tests.nv    # time in proportion to the document, for each kind of item
+novo test --isolate tests/mutation_tests.nv  # 3000 documents changed at random, from a fixed seed
 ```
 
 The vectors are configparser's own documented examples: the

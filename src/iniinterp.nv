@@ -49,121 +49,209 @@ fn chain_name(section: Str, key: Str) -> Str
 
 // The section a lookup lands in for a name that did not name one: the
 // section asked for, then the fallback — the order `inidoc.get` uses.
-fn landing_section(doc: IniDocument, section: Str, name: Str) -> Str
-    if inidoc.get_local(doc, section, name) != None
+fn landing_section(x: IniExpander, section: Str, name: Str) -> Str
+    if x.index.has(chain_name(section, name))
         return section
-    if doc.default_section != "" and doc.default_section != section
-        if inidoc.get_local(doc, doc.default_section, name) != None
-            return doc.default_section
+    let fallback = x.default_section
+    if fallback != "" and fallback != section and x.index.has(chain_name(fallback, name))
+        return fallback
     section
 
-// The line the entry that answers this lookup is on, or 0 when nothing
-// answers it.
-fn line_in(doc: IniDocument, section: Str, name: Str) -> Int
-    match inidoc.entry(doc, section, name)
-        Some(e) => e.line
-        // cov: skip — `home` comes from `landing_section`, which asks
-        // the same question of the same document, so the entry that
-        // answered the lookup answers this one too.
-        None    => 0
+// Count bytes read or written against the call's bound.
+fn spend(var x: IniExpander, k: Int, line: Int) -> Result<Bool, inierror.IniFault>
+    x.spent = x.spent + k
+    if x.spent > x.limits.max_total_bytes
+        return Err(inierror.fault(IniExpansionTooLarge, line, 1))
+    Ok(true)
 
 // One named reference resolved: where it lands, whether it has been
-// seen already in this chain, and the recursion into its value.
+// seen already in this chain, and the recursion into its value.  The
+// answer is the expanded text and the height of the recursion below
+// it, which says how long a chain the text may be reused under.
 //
 // `line` is the line of the value the REFERENCE is written in, which
 // is the line a fault is reported at — the value that closed a loop,
 // not the one that opened it.
-fn resolve_named(doc: IniDocument, section: Str, named_section: Str, name: Str,
-                 style: IniInterpolation, chain: [Str], line: Int) -> Result<Str, inierror.IniFault>
+fn resolve_named(var x: IniExpander, section: Str, named_section: Str, name: Str,
+                 style: IniInterpolation, chain: [Str],
+                 line: Int) -> Result<(Str, Int), inierror.IniFault>
     let where = if named_section == ""
         section
     else
         named_section
-    let home = landing_section(doc, where, name)
+    let home = landing_section(x, where, name)
     let full = chain_name(home, name)
     if list.contains(chain, full)
         return Err(inierror.fault(IniInterpolationCycle, line, 1))
-    match inidoc.entry(doc, home, name)
-        Some(e) => resolve(doc, home, e.raw, style, list.concat(chain, [full]), e.line)
-        None    => Err(inierror.fault(IniUnknownReference, line, 1))
+    // A value already expanded is reused when the chain leading to it
+    // leaves room for the depth its own expansion took.  An expansion
+    // that succeeded reaches no key twice, so it reaches no key of a
+    // chain that leads to it, except when the chain starts at a key
+    // that a repeated key shadows: that key's name is in the chain while
+    // its first value is not, and a value already expanded may reach the
+    // name.  Such a value is expanded afresh, within `max_total_bytes`.
+    let m = if x.shadowed
+        -1
+    else
+        x.memo.get(full) ?? -1
+    if m >= 0 and list.len(chain) + 1 + x.heights[m] <= x.limits.max_depth
+        return Ok((x.texts[m], x.heights[m]))
+    let at = x.index.get(full) ?? -1
+    if at < 0
+        return Err(inierror.fault(IniUnknownReference, line, 1))
+    let raw = x.raws[at]
+    let own_line = x.lines[at]
+    let (text, height) = resolve(var x, home, raw, style, list.concat(chain, [full]), own_line)!
+    x.memo.set(full, list.len(x.texts))
+    list.push(x.texts, text)
+    list.push(x.heights, height)
+    Ok((text, height))
 
 // Every reference in a raw value expanded, one level of a recursive
 // resolution.  `chain` is the names already being resolved, so that a
 // value that comes back to itself is named a cycle rather than
 // followed until the depth limit; the limit catches the chain that is
-// merely long.
+// merely long.  The answer is the text and the height of the
+// recursion below this value: 0 when it references nothing.
 //
 // A `%` or `$` that is neither an escape nor a well-formed reference
 // is a syntax fault, which is configparser's own answer and the reason
 // `escape` exists.
-fn resolve(doc: IniDocument, section: Str, raw: Str, style: IniInterpolation, chain: [Str],
-           line: Int) -> Result<Str, inierror.IniFault>
-    if list.len(chain) > INTERPOLATION_DEPTH_LIMIT
+fn resolve(var x: IniExpander, section: Str, raw: Str, style: IniInterpolation, chain: [Str],
+           line: Int) -> Result<(Str, Int), inierror.IniFault>
+    if list.len(chain) > x.limits.max_depth
         return Err(inierror.fault(IniInterpolationCycle, line, 1))
-    var out = ""
+    let n = str.len(raw)
+    spend(var x, n, line)!
+    var out: [Str] = []
+    var size = 0
+    var height = 0
     var plain = 0
     var i = 0
-    let n = str.len(raw)
     while i < n
         let b = str.byte_at_or(raw, i, 0)
+        var piece = ""
+        var close = -1
+        var skip = 0
+        var named = ""
+        var name = ""
+        var is_ref = false
         if style == IniInterpBasic and b == 37
             let next = str.byte_at_or(raw, i + 1, 0)
             if next == 37
-                out = "${out}${str.slice(raw, plain, i)}%"
-                i = i + 2
-                plain = i
-                continue
-            if next != 40
+                piece = "%"
+                skip = 2
+            elif next != 40
                 return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
-            let close = str.index_from(raw, ")s", i + 2) ?? -1
-            if close < 0
-                return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
-            out = "${out}${str.slice(raw, plain, i)}"
-            match resolve_named(doc, section, "", str.slice(raw, i + 2, close), style, chain, line)
-                Err(f)   =>
-                    return Err(f)
-                Ok(text) =>
-                    out = "${out}${text}"
-            i = close + 2
-            plain = i
-            continue
-        if style == IniInterpExtended and b == 36
+            else
+                close = str.index_from(raw, ")s", i + 2) ?? -1
+                if close < 0
+                    return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
+                name = str.slice(raw, i + 2, close)
+                skip = close + 2 - i
+                is_ref = true
+        elif style == IniInterpExtended and b == 36
             let next = str.byte_at_or(raw, i + 1, 0)
             if next == 36
-                out = "${out}${str.slice(raw, plain, i)}$"
-                i = i + 2
-                plain = i
-                continue
-            if next != 123
+                piece = "$"
+                skip = 2
+            elif next != 123
                 return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
-            let close = str.index_from(raw, "}", i + 2) ?? -1
-            if close < 0
-                return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
-            let parts = str.split(str.slice(raw, i + 2, close), ":")
-            if list.len(parts) > 2
-                return Err(inierror.fault(IniBadReference, line, 1))
-            let named = if list.len(parts) == 2
-                list.get(parts, 0, "")
             else
-                ""
-            let name = list.get(parts, list.len(parts) - 1, "")
-            out = "${out}${str.slice(raw, plain, i)}"
-            match resolve_named(doc, section, named, name, style, chain, line)
-                Err(f)   =>
-                    return Err(f)
-                Ok(text) =>
-                    out = "${out}${text}"
-            i = close + 1
-            plain = i
+                close = str.index_from(raw, "}", i + 2) ?? -1
+                if close < 0
+                    return Err(inierror.fault(IniBadInterpolationSyntax, line, 1))
+                let parts = str.split(str.slice(raw, i + 2, close), ":")
+                if list.len(parts) > 2
+                    return Err(inierror.fault(IniBadReference, line, 1))
+                if list.len(parts) == 2
+                    named = list.get(parts, 0, "")
+                name = list.get(parts, list.len(parts) - 1, "")
+                skip = close + 1 - i
+                is_ref = true
+        if skip == 0
+            i = i + 1
             continue
-        i = i + 1
-    Ok("${out}${str.slice(raw, plain, n)}")
+        list.push(out, str.slice(raw, plain, i))
+        size = size + i - plain
+        if is_ref
+            let (text, h) = resolve_named(var x, section, named, name, style, chain, line)!
+            piece = text
+            if h + 1 > height
+                height = h + 1
+        list.push(out, piece)
+        size = size + str.len(piece)
+        spend(var x, str.len(piece), line)!
+        if size > x.limits.max_str_bytes
+            return Err(inierror.fault(IniExpansionTooLarge, line, 1))
+        i = i + skip
+        plain = i
+    list.push(out, str.slice(raw, plain, n))
+    size = size + n - plain
+    if size > x.limits.max_str_bytes
+        return Err(inierror.fault(IniExpansionTooLarge, line, 1))
+    Ok((str.join(out, ""), height))
 
 // How deep a chain of references may go before it is called a cycle.
 //
 // Ten, which is more than any real file and small enough that the
-// error arrives while a person still remembers what they typed.
+// error arrives while a person still remembers what they typed.  It is
+// the default of `IniLimits.max_depth`.
 pub const INTERPOLATION_DEPTH_LIMIT = 10
+
+// The bounds on one expansion call, each with a default.
+//
+// `IniLimits {}` is the defaults, which is what `value`, `expand`,
+// `expand_document`, `check` and `inicfg`'s conversions use.  A value
+// that is expanded once is reused for every later reference to it in
+// the same call, so a call costs time in proportion to what it writes;
+// the bounds keep what it writes in proportion to the document.
+//
+// | Member            | Default     | At the limit                      |
+// |-------------------|-------------|-----------------------------------|
+// | `max_depth`       | 10          | `IniInterpolationCycle`           |
+// | `max_str_bytes`   | 16 MiB      | `IniExpansionTooLarge`            |
+// | `max_total_bytes` | 256 MiB     | `IniExpansionTooLarge`            |
+// | `max_items`       | 1,048,576   | `IniTooManyItems`                 |
+//
+// ```novo
+// use iniinterp
+//
+// fn main() [io]
+//     let l = IniLimits { max_str_bytes: 65536 }
+//     println("${l.max_depth}")                 // 10
+// ```
+pub struct IniLimits
+    // How deep a chain of references may go.
+    max_depth: Int = 10
+    // The longest one value may be once its references are expanded,
+    // in bytes.
+    max_str_bytes: Int = 16777216
+    // How many bytes one call may read and write in all, counting each
+    // value it expands and each copy of an expanded value it writes.
+    max_total_bytes: Int = 268435456
+    // How many entries a conversion in `inicfg` may copy from the
+    // fallback section into the other sections, in all.
+    max_items: Int = 1048576
+
+// A document made ready for expansion: its values indexed by section
+// and key, and the values expanded so far, which later references
+// reuse.
+//
+// `prepare` makes one, and `expand_prepared` expands with it.  A caller
+// expanding many values of one document prepares it once.
+pub struct IniExpander
+    limits: IniLimits
+    default_section: Str
+    var index: HashMap<Str, Int>
+    var raws: [Str]
+    var lines: [Int]
+    var memo: HashMap<Str, Int>
+    var texts: [Str]
+    var heights: [Int]
+    var spent: Int
+    // Whether the value being expanded is a repeated key's later value.
+    var shadowed: Bool
 
 // Which spelling a document uses.
 //
@@ -238,17 +326,98 @@ pub fn style_name(style: IniInterpolation) -> Str []
 // ```
 pub fn value(doc: inidoc.IniDocument, section: Str, key: Str,
              style: IniInterpolation) -> Result<?Str, inierror.IniFault> []
-    match inidoc.get(doc, section, key)
-        None      =>
-            return Ok(None)
-        Some(raw) =>
-            let home = landing_section(doc, section, key)
-            let line = line_in(doc, home, key)
-            match resolve(doc, home, raw, style, [chain_name(home, key)], line)
-                Err(f)   =>
-                    return Err(f)
-                Ok(text) =>
-                    return Ok(Some(text))
+    value_with(doc, section, key, style, IniLimits {  })
+
+// `value` within the bounds the caller names.
+//
+// ```novo
+// use iniinterp
+// use iniread
+//
+// fn main() [io]
+//     match iniread.read("[p]\nroot = /srv\ndata = %(root)s/data\n")
+//         Err(_)  => println("did not parse")
+//         Ok(doc) =>
+//             match iniinterp.value_with(doc, "p", "data", IniInterpBasic, IniLimits { max_str_bytes: 64 })
+//                 Ok(v)  => println(v ?? "unset")
+//                 Err(f) => println(f.message())
+// ```
+pub fn value_with(doc: inidoc.IniDocument, section: Str, key: Str, style: IniInterpolation,
+                  limits: IniLimits) -> Result<?Str, inierror.IniFault> []
+    var x = prepare(doc, limits)
+    let home = landing_section(x, section, key)
+    let full = chain_name(home, key)
+    let at = x.index.get(full) ?? -1
+    if at < 0
+        return Ok(None)
+    let raw = x.raws[at]
+    let line = x.lines[at]
+    let (text, _) = resolve(var x, home, raw, style, [full], line)!
+    Ok(Some(text))
+
+// A document made ready for `expand_prepared`, with the bounds every
+// expansion made with it shares.
+//
+// ```novo
+// use iniinterp
+// use iniread
+//
+// fn main() [io]
+//     match iniread.read("[p]\nroot = /srv\n")
+//         Err(_)  => println("did not parse")
+//         Ok(doc) =>
+//             var x = iniinterp.prepare(doc, IniLimits {  })
+//             match iniinterp.expand_prepared(var x, "p", "%(root)s/log", IniInterpBasic)
+//                 Ok(v)  => println(v)
+//                 Err(_) => println("could not expand")
+// ```
+pub fn prepare(doc: inidoc.IniDocument, limits: IniLimits) -> IniExpander []
+    var index: HashMap<Str, Int> = HashMap.new()
+    var raws: [Str] = []
+    var lines: [Int] = []
+    for s in doc.sections
+        for e in s.entries
+            let full = chain_name(s.name, e.key)
+            if not index.has(full)
+                index.set(full, list.len(raws))
+            list.push(raws, e.raw)
+            list.push(lines, e.line)
+    IniExpander { limits: limits, default_section: doc.default_section, index: index, raws: raws,
+                  lines: lines, memo: HashMap.new(), texts: [], heights: [], spent: 0,
+                  shadowed: false }
+
+// Expand one entry of the document, the `at`-th in the order `prepare`
+// walked them.
+fn resolve_entry(var x: IniExpander, section: Str, e: IniEntry, at: Int,
+                 style: IniInterpolation) -> Result<(Str, Int), inierror.IniFault>
+    let full = chain_name(section, e.key)
+    x.shadowed = (x.index.get(full) ?? at) != at
+    let answer = resolve(var x, section, e.raw, style, [full], e.line)
+    x.shadowed = false
+    answer
+
+// `expand` with a prepared document: what `inicfg` uses to expand every
+// value of a document at the cost of expanding each once.
+//
+// ```novo
+// use iniinterp
+// use iniread
+//
+// fn main() [io]
+//     match iniread.read("[p]\nroot = /srv\n")
+//         Err(_)  => println("did not parse")
+//         Ok(doc) =>
+//             var x = iniinterp.prepare(doc, IniLimits {  })
+//             match iniinterp.expand_prepared(var x, "p", "%(root)s/a", IniInterpBasic)
+//                 Ok(v)  => println(v)
+//                 Err(_) => println("could not expand")
+// ```
+pub fn expand_prepared(var x: IniExpander, section: Str, raw: Str,
+                       style: IniInterpolation) -> Result<Str, inierror.IniFault> []
+    // Text that is not in the document has no name of its own, so the
+    // chain starts empty and a fault carries no line.
+    let (text, _) = resolve(var x, section, raw, style, [], 0)!
+    Ok(text)
 
 // A raw string expanded as if it were a value of this section.
 //
@@ -270,9 +439,26 @@ pub fn value(doc: inidoc.IniDocument, section: Str, key: Str,
 // ```
 pub fn expand(doc: inidoc.IniDocument, section: Str, raw: Str,
               style: IniInterpolation) -> Result<Str, inierror.IniFault> []
-    // Text that is not in the document has no name of its own, so the
-    // chain starts empty and a fault carries no line.
-    resolve(doc, section, raw, style, [], 0)
+    expand_with(doc, section, raw, style, IniLimits {  })
+
+// `expand` within the bounds the caller names.
+//
+// ```novo
+// use iniinterp
+// use iniread
+//
+// fn main() [io]
+//     match iniread.read("[p]\nroot = /srv\n")
+//         Err(_)  => println("did not parse")
+//         Ok(doc) =>
+//             match iniinterp.expand_with(doc, "p", "%(root)s/log", IniInterpBasic, IniLimits {  })
+//                 Ok(v)  => println(v)
+//                 Err(_) => println("could not expand")
+// ```
+pub fn expand_with(doc: inidoc.IniDocument, section: Str, raw: Str, style: IniInterpolation,
+                   limits: IniLimits) -> Result<Str, inierror.IniFault> []
+    var x = prepare(doc, limits)
+    expand_prepared(var x, section, raw, style)
 
 // Every value in the document, expanded in place.
 //
@@ -295,18 +481,36 @@ pub fn expand(doc: inidoc.IniDocument, section: Str, raw: Str,
 // ```
 pub fn expand_document(doc: inidoc.IniDocument,
                        style: IniInterpolation) -> Result<inidoc.IniDocument, inierror.IniFault> []
+    expand_document_with(doc, style, IniLimits {  })
+
+// `expand_document` within the bounds the caller names.
+//
+// ```novo
+// use iniinterp
+// use iniread
+//
+// fn main() [io]
+//     match iniread.read("[p]\nroot = /srv\ndata = %(root)s/d\n")
+//         Err(_)  => println("did not parse")
+//         Ok(doc) =>
+//             match iniinterp.expand_document_with(doc, IniInterpBasic, IniLimits {  })
+//                 Ok(_)  => println("expanded")
+//                 Err(_) => println("could not expand")
+// ```
+pub fn expand_document_with(doc: inidoc.IniDocument, style: IniInterpolation,
+                            limits: IniLimits) -> Result<inidoc.IniDocument, inierror.IniFault> []
+    var x = prepare(doc, limits)
     var sections: [IniSection] = []
+    var at = 0
     for s in doc.sections
         var entries: [IniEntry] = no_entries()
         for e in s.entries
-            match resolve(doc, s.name, e.raw, style, [chain_name(s.name, e.key)], e.line)
-                Err(f)   =>
-                    return Err(f)
-                Ok(text) =>
-                    list.push(entries, IniEntry { key: e.key, raw: text,
-                                                  comments_above: e.comments_above,
-                                                  comment_after: e.comment_after,
-                                                  delimiter: e.delimiter, line: e.line })
+            let (text, _) = resolve_entry(var x, s.name, e, at, style)!
+            at = at + 1
+            list.push(entries, IniEntry { key: e.key, raw: text,
+                                          comments_above: e.comments_above,
+                                          comment_after: e.comment_after,
+                                          delimiter: e.delimiter, line: e.line })
         list.push(sections, IniSection { name: s.name, entries: entries,
                                          comments_above: s.comments_above,
                                          comment_after: s.comment_after, line: s.line })
@@ -429,12 +633,39 @@ pub fn escape(text: Str, style: IniInterpolation) -> Str []
 //             println("${list.len(bad)}")
 // ```
 pub fn check(doc: inidoc.IniDocument, style: IniInterpolation) -> [inierror.IniFault] []
+    check_with(doc, style, IniLimits {  })
+
+// `check` within the bounds the caller names.  Once the call has read
+// and written `max_total_bytes`, the fault for that is the last one the
+// list holds.
+//
+// ```novo
+// use std.list
+// use iniinterp
+// use iniread
+//
+// fn main() [io]
+//     match iniread.read("[p]\na = %(nope)s\n")
+//         Err(_)  => println("did not parse")
+//         Ok(doc) =>
+//             let bad = iniinterp.check_with(doc, IniInterpBasic, IniLimits {  })
+//             println("${list.len(bad)}")
+// ```
+pub fn check_with(doc: inidoc.IniDocument, style: IniInterpolation,
+                  limits: IniLimits) -> [inierror.IniFault] []
     var bad: [inierror.IniFault] = no_faults()
     if style == IniInterpNone
         return bad
+    var x = prepare(doc, limits)
+    var at = 0
     for s in doc.sections
         for e in s.entries
-            match resolve(doc, s.name, e.raw, style, [chain_name(s.name, e.key)], e.line)
-                Err(f) => list.push(bad, f)
+            let answer = resolve_entry(var x, s.name, e, at, style)
+            at = at + 1
+            match answer
+                Err(f) =>
+                    list.push(bad, f)
+                    if x.spent > limits.max_total_bytes
+                        return bad
                 Ok(_)  => ()
     bad

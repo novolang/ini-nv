@@ -1,0 +1,226 @@
+// limits_tests.nv — the size bounds of `IniOptions` and `IniLimits` at
+// their value and one past it, and expansions far larger than the
+// document, each answered with a fault that names the line.
+//
+//     novo test tests/limits_tests.nv
+
+use std.test
+use std.str
+use std.time
+use cfgvalue
+use inidoc
+use inierror
+use iniread
+use iniinterp
+use inicfg
+
+// `n` copies of `s`.
+fn times(s: Str, n: Int) -> Str
+    let b = str.builder_new()
+    for _ in 0..n
+        str.builder_append(b, s)
+    let out = str.builder_to_str(b)
+    str.builder_drop(b)
+    out
+
+// The kind of the fault a read answered, by its name, or "read".
+fn read_fault(text: Str, options: IniOptions) -> Str
+    match iniread.parse(text, options)
+        Ok(_)  => "read"
+        Err(f) => inierror.kind_name(f.kind)
+
+// The line of the fault a read answered, or 0.
+fn fault_line(text: Str, options: IniOptions) -> Int
+    match iniread.parse(text, options)
+        Ok(_)  => 0
+        Err(f) => f.line
+
+fn doc_of(text: Str) -> IniDocument
+    match iniread.read(text)
+        Ok(d)  => d
+        Err(_) => inidoc.empty()
+
+@test
+fn test_the_reader_bounds_have_defaults() [io]
+    let o = iniread.defaults()
+    test.assert(o.max_key_bytes == 4096)
+    test.assert(o.max_str_bytes == 16777216)
+    test.assert(o.max_items == 1048576)
+    test.assert(o.max_total_bytes == 67108864)
+    test.assert(iniread.configparser().max_items == 1048576)
+    test.assert(iniread.rust_ini().max_total_bytes == 67108864)
+    let l = IniLimits {  }
+    test.assert(l.max_depth == iniinterp.INTERPOLATION_DEPTH_LIMIT)
+    test.assert(l.max_str_bytes == 16777216)
+    test.assert(l.max_total_bytes == 268435456)
+    test.assert(l.max_items == 1048576)
+
+@test
+fn test_each_reader_bound_at_its_value_and_one_past() [io]
+    var o = iniread.defaults()
+    o.max_key_bytes = 4
+    test.case("a key and a section name")
+    test.assert(read_fault("[abcd]\nabcd = 1\n", o) == "read")
+    test.assert(read_fault("[abcd]\nabcde = 1\n", o) == "key-too-long")
+    test.assert(read_fault("[abcde]\n", o) == "key-too-long")
+    test.assert(fault_line("[a]\nb = 1\nabcde = 1\n", o) == 3)
+    var v = iniread.defaults()
+    v.max_str_bytes = 5
+    test.case("a value, and one joined from continuation lines")
+    test.assert(read_fault("[a]\nk = 12345\n", v) == "read")
+    test.assert(read_fault("[a]\nk = 123456\n", v) == "value-too-long")
+    test.assert(read_fault("[a]\nk = 12\n  34\n", v) == "read")
+    test.assert(read_fault("[a]\nk = 12\n  34\n  5\n", v) == "value-too-long")
+    test.assert(fault_line("[a]\nk = 12\n  34\n  5\n", v) == 4)
+    var m = iniread.defaults()
+    m.max_items = 2
+    test.case("keys in a section, and sections in a document")
+    test.assert(read_fault("[a]\nx = 1\ny = 2\n[b]\n", m) == "read")
+    test.assert(read_fault("[a]\nx = 1\ny = 2\nz = 3\n", m) == "too-many-items")
+    test.assert(read_fault("[a]\n[b]\n[c]\n", m) == "too-many-items")
+    test.assert(fault_line("[a]\n[b]\n[c]\n", m) == 3)
+    test.case("a section opened again keeps counting its keys")
+    m.duplicate_sections = IniDupLastWins
+    test.assert(read_fault("[a]\nx = 1\n[b]\n[a]\ny = 2\n", m) == "read")
+    test.assert(read_fault("[a]\nx = 1\n[b]\n[a]\ny = 2\nz = 3\n", m) == "too-many-items")
+    var t = iniread.defaults()
+    t.max_total_bytes = 8
+    test.case("the document")
+    test.assert(read_fault("[a]\nb=1\n", t) == "read")
+    test.assert(read_fault("[a]\nbc=1\n", t) == "document-too-large")
+
+@test
+fn test_a_reopened_section_keeps_its_place_and_its_keys() [io]
+    var o = iniread.defaults()
+    o.duplicate_sections = IniDupLastWins
+    o.duplicate_keys = IniDupLastWins
+    match iniread.parse("[a]\nx = 1\n[b]\ny = 2\n[a]\nx = 3\nz = 4\n  more\n", o)
+        Err(_) => test.fail("the document reads")
+        Ok(d)  =>
+            test.assert(inidoc.section_names(d) == ["a", "b"])
+            test.assert(inidoc.local_keys(d, "a") == ["x", "z"])
+            test.assert(inidoc.get(d, "a", "x") == Some("3"))
+            test.assert(inidoc.get(d, "a", "z") == Some("4\nmore"))
+    o.duplicate_keys = IniDupRefuse
+    test.assert(read_fault("[a]\nx = 1\n[b]\n[a]\nx = 2\n", o) == "duplicate-key")
+    test.assert(read_fault("[a]\nx = 1\n[b]\nx = 2\n", o) == "read")
+
+@test
+fn test_an_expansion_past_its_bounds_is_refused() [io, time]
+    test.case("a value that multiplies at every level stops at the length bound")
+    var text = "[p]\nk0 = " + times("x", 100) + "\n"
+    for i in 1..10
+        text = text + "k${i} = " + times("%(k${i - 1})s", 100) + "\n"
+    let d = doc_of(text)
+    let t0 = time.ticks_us()
+    match iniinterp.value(d, "p", "k9", IniInterpBasic)
+        Ok(_)  => test.fail("the expansion passes 16 MiB")
+        // k3 is the first value past 16 MiB, and it is on line 5.
+        Err(f) => test.assert(f.kind == IniExpansionTooLarge and f.line == 5)
+    match iniinterp.expand_document(d, IniInterpBasic)
+        Ok(_)  => test.fail("the expansion passes 16 MiB")
+        Err(f) => test.assert(f.kind == IniExpansionTooLarge)
+    test.assert(list.len(iniinterp.check(d, IniInterpBasic)) > 0)
+    test.assert(time.ticks_us() - t0 < 10000000)
+    test.case("the same at a bound the caller names")
+    let small = IniLimits { max_str_bytes: 1000 }
+    match iniinterp.value_with(d, "p", "k1", IniInterpBasic, small)
+        Ok(_)  => test.fail("k1 is 10000 bytes")
+        Err(f) => test.assert(f.kind == IniExpansionTooLarge)
+    match iniinterp.value_with(d, "p", "k0", IniInterpBasic, small)
+        Ok(v)  => test.assert(v == Some(times("x", 100)))
+        Err(_) => test.fail("k0 is 100 bytes")
+    test.case("a call's total is bounded across values")
+    let tight = IniLimits { max_total_bytes: 50000 }
+    let many = doc_of("[p]\nk0 = " + times("x", 1000) + "\n" + times("a = %(k0)s\n", 1) +
+                      "b = " + times("%(k0)s", 30) + "\nc = " + times("%(k0)s", 30) + "\n")
+    match iniinterp.expand_document_with(many, IniInterpBasic, tight)
+        Ok(_)  => test.fail("the document expands to more than 50000 bytes")
+        Err(f) => test.assert(f.kind == IniExpansionTooLarge)
+    let bad = iniinterp.check_with(many, IniInterpBasic, tight)
+    test.assert(list.len(bad) == 1)
+    test.case("the extended spelling is bounded the same way")
+    var ext = "[p]\nk0 = " + times("x", 100) + "\n"
+    for i in 1..10
+        ext = ext + "k${i} = " + times("\${k${i - 1}}", 100) + "\n"
+    match iniinterp.expand_with(doc_of(ext), "p", "\${k9}", IniInterpExtended, IniLimits {  })
+        Ok(_)  => test.fail("the expansion passes 16 MiB")
+        Err(f) => test.assert(f.kind == IniExpansionTooLarge)
+
+@test
+fn test_the_depth_bound_holds_where_a_value_is_reused() [io]
+    // k3 is first expanded at the end of a short chain, and then reached
+    // again at the end of one too long for what it needs.
+    var text = "[p]\nk0 = x\n"
+    for i in 1..8
+        text = text + "k${i} = %(k${i - 1})s\n"
+    text = text + "short = %(k3)s\nlong = %(k7)s\n"
+    let d = doc_of(text)
+    let lim = IniLimits { max_depth: 6 }
+    match iniinterp.value_with(d, "p", "short", IniInterpBasic, lim)
+        Ok(v)  => test.assert(v == Some("x"))
+        Err(_) => test.fail("short is five deep")
+    let faults = iniinterp.check_with(d, IniInterpBasic, lim)
+    var lines: [Int] = []
+    for f in faults
+        test.assert(f.kind == IniInterpolationCycle)
+        list.push(lines, f.line)
+    // k6, k7 and long pass the bound; the fault is at the value the
+    // chain had reached, k0, k1 and k2, on lines 2, 3 and 4.
+    test.assert(lines == [2, 3, 4])
+    test.case("the same answer as the value expanded on its own")
+    match iniinterp.value_with(d, "p", "k7", IniInterpBasic, lim)
+        Ok(_)  => test.fail("k7 is eight deep")
+        Err(f) => test.assert(f.line == 3)
+
+@test
+fn test_a_flattened_tree_is_bounded_in_the_entries_it_copies() [io]
+    var text = "[DEFAULT]\n"
+    for i in 0..30
+        text = text + "d${i} = ${i}\n"
+    for i in 0..30
+        text = text + "[s${i}]\nown = 1\n"
+    let d = doc_of(text)
+    match inicfg.to_config_with(d, IniInterpNone, IniDefaultsFlattened, IniLimits { max_items: 900 })
+        Ok(v)  => test.assert(list.len(cfgvalue.keys_of(v)) == 30)
+        Err(_) => test.fail("900 entries are copied")
+    match inicfg.to_config_with(d, IniInterpNone, IniDefaultsFlattened, IniLimits { max_items: 899 })
+        Ok(_)  => test.fail("900 entries pass a bound of 899")
+        Err(f) => test.assert(f.kind == IniTooManyItems)
+    match inicfg.to_config_typed_with(d, IniInterpNone, IniDefaultsAsSection, IniLimits { max_items: 1 })
+        Ok(v)  => test.assert(list.len(cfgvalue.keys_of(v)) == 31)
+        Err(_) => test.fail("nothing is copied when the fallback is a section")
+
+@test
+fn test_every_new_fault_has_a_name_and_a_sentence() [io]
+    for k in [IniDocumentTooLarge, IniKeyTooLong, IniValueTooLong, IniTooManyItems, IniExpansionTooLarge]
+        let f = inierror.fault(k, 3, 1)
+        test.assert(str.len(inierror.kind_name(k)) > 0)
+        test.assert(str.starts_with(inierror.message(f), "line 3: "))
+
+@test
+fn test_a_lookup_that_misses_and_a_value_too_long_without_references() [io]
+    let d = doc_of("[a]\nx = 1\n[b]\ny = 2\n")
+    test.case("an entry looked up in a section that lacks it, and in none")
+    match inidoc.entry(d, "a", "nope")
+        Some(_) => test.fail("there is no such key")
+        None    => test.assert(true)
+    match inidoc.entry(d, "zz", "x")
+        Some(_) => test.fail("there is no such section")
+        None    => test.assert(true)
+    test.case("a value with no reference is held to the length bound")
+    match iniinterp.expand_with(d, "a", times("x", 51), IniInterpBasic, IniLimits { max_str_bytes: 50 })
+        Ok(_)  => test.fail("51 bytes pass a bound of 50")
+        Err(f) => test.assert(f.kind == IniExpansionTooLarge)
+
+@test
+fn test_a_prepared_document_expands_many_values() [io]
+    let d = doc_of("[p]\nroot = /srv\nlog = %(root)s/log\n")
+    var x = iniinterp.prepare(d, IniLimits {  })
+    for _ in 0..3
+        match iniinterp.expand_prepared(var x, "p", "%(log)s/a", IniInterpBasic)
+            Ok(v)  => test.assert(v == "/srv/log/a")
+            Err(_) => test.fail("the reference resolves")
+    match iniinterp.expand_prepared(var x, "p", "%(nope)s", IniInterpBasic)
+        Ok(_)  => test.fail("there is no such key")
+        Err(f) => test.assert(f.kind == IniUnknownReference)

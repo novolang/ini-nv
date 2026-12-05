@@ -12,7 +12,8 @@
 // which reading, and that is what `iniread.IniOptions` decides.  A
 // duplicate key is a fault only when the caller asked for it to be one.
 // What is left here is the small set of lines that have no reading at
-// all under any policy, plus the three ways interpolation can fail.
+// all under any policy, the ways interpolation can fail, and the bounds
+// a document or an expansion can pass.
 
 // What was wrong, named.
 //
@@ -49,7 +50,8 @@ pub enum IniFaultKind
     // A reference to a key no section in scope has.
     IniUnknownReference
     // A chain of references that comes back to where it started, or
-    // that runs past `iniinterp.INTERPOLATION_DEPTH_LIMIT`.
+    // that runs past `iniinterp.IniLimits.max_depth`, whose default is
+    // `iniinterp.INTERPOLATION_DEPTH_LIMIT`.
     IniInterpolationCycle
     // A `${a:b:c}` — an extended reference with more than one colon,
     // which names no section and no key.
@@ -73,6 +75,21 @@ pub enum IniFaultKind
     // reader would strip, or an empty one under a dialect that refuses
     // empty values.
     IniValueNotWritable
+    // A document longer than `IniOptions.max_total_bytes`.
+    IniDocumentTooLarge
+    // A key or a section name longer than `IniOptions.max_key_bytes`.
+    IniKeyTooLong
+    // A value, its continuation lines joined, longer than
+    // `IniOptions.max_str_bytes`.
+    IniValueTooLong
+    // More keys in one section, or more sections in one document, than
+    // `IniOptions.max_items`; or more entries copied from the fallback
+    // section than `IniLimits.max_items`.
+    IniTooManyItems
+    // An expansion past one of `IniLimits`' bounds: one value longer
+    // than `max_str_bytes` once its references are expanded, or one call
+    // that reads and writes more than `max_total_bytes`.
+    IniExpansionTooLarge
 
 // A fault: what, and which line.
 //
@@ -112,6 +129,11 @@ fn describe(kind: IniFaultKind) -> Str
         IniScalarAtRoot           => "a scalar where a table of sections belongs"
         IniKeyNotWritable         => "a key the dialect has no way to write"
         IniValueNotWritable       => "a value the reader would not read back"
+        IniDocumentTooLarge       => "a document longer than the limit on its size"
+        IniKeyTooLong             => "a key or a section name longer than the limit on its length"
+        IniValueTooLong           => "a value longer than the limit on its length"
+        IniTooManyItems           => "more keys in a section, or sections in a document, than the limit"
+        IniExpansionTooLarge      => "an expansion larger than the limit on its size"
 
 // The one-line sentence: what went wrong, the kind's name, and the line
 // it happened on.  A fault that carries no line — one built by hand, or
@@ -176,6 +198,11 @@ pub fn kind_name(kind: IniFaultKind) -> Str []
         IniScalarAtRoot           => "scalar-at-root"
         IniKeyNotWritable         => "key-not-writable"
         IniValueNotWritable       => "value-not-writable"
+        IniDocumentTooLarge       => "document-too-large"
+        IniKeyTooLong             => "key-too-long"
+        IniValueTooLong           => "value-too-long"
+        IniTooManyItems           => "too-many-items"
+        IniExpansionTooLarge      => "expansion-too-large"
 
 // One line about the fault, with the line number in it.
 //

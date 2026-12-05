@@ -75,15 +75,6 @@ fn entry_of(doc: IniDocument, section_name: Str, key: Str) -> ?IniEntry
                 None    => ()
     None
 
-// The first entry with this key, or -1.
-fn entry_index(entries: [IniEntry], key: Str) -> Int
-    var i = 0
-    for e in entries
-        if e.key == key
-            return i
-        i = i + 1
-    -1
-
 // A section with this name, all of them searched in order.
 fn section_with(sections: [IniSection], name: Str) -> ?IniSection
     for s in sections
@@ -177,11 +168,11 @@ fn raw_values(doc: IniDocument, section_name: Str, key: Str) -> [Str]
                     list.push(out, e.raw)
     out
 
-// `key` once, at the end, unless it is there already.
-fn push_key_once(var xs: [Str], key: Str)
-    for k in xs
-        if k == key
-            return
+// `key` once, at the end, unless `seen` holds it already.
+fn push_key_once(var xs: [Str], var seen: HashMap<Str, Bool>, key: Str)
+    if seen.has(key)
+        return
+    seen.set(key, true)
     list.push(xs, key)
 
 // The line a write to this section would land on: one past the last
@@ -214,15 +205,23 @@ fn document_end_line(doc: IniDocument) -> Int
 // document has takes the earlier one's place, and keeps the later
 // document's spelling of it.
 fn merged_section(base_s: IniSection, over_s: IniSection) -> IniSection
+    var later: HashMap<Str, Int> = HashMap.new()
+    var i = 0
+    for e in over_s.entries
+        if not later.has(e.key)
+            later.set(e.key, i)
+        i = i + 1
+    var earlier: HashMap<Str, Bool> = HashMap.new()
     var entries: [IniEntry] = []
     for e in base_s.entries
-        match entry_with(over_s.entries, e.key)
-            Some(w) =>
-                entries = list.push(entries, w)
+        earlier.set(e.key, true)
+        match later.get(e.key)
+            Some(k) =>
+                entries = list.push(entries, over_s.entries[k])
             None    =>
                 entries = list.push(entries, e)
     for e in over_s.entries
-        if entry_index(base_s.entries, e.key) < 0
+        if not earlier.has(e.key)
             entries = list.push(entries, e)
     rebuilt_section(base_s, entries)
 
@@ -387,16 +386,17 @@ pub fn has_section(doc: IniDocument, name: Str) -> Bool []
 // ```
 pub fn keys(doc: IniDocument, section_name: Str) -> [Str] []
     var out: [Str] = []
+    var seen: HashMap<Str, Bool> = HashMap.new()
     for s in doc.sections
         if s.name == section_name
             for e in s.entries
-                push_key_once(var out, e.key)
+                push_key_once(var out, var seen, e.key)
     let fallback = doc.default_section
     if fallback != "" and fallback != section_name
         for s in doc.sections
             if s.name == fallback
                 for e in s.entries
-                    push_key_once(var out, e.key)
+                    push_key_once(var out, var seen, e.key)
     out
 
 // The keys a section itself declares, in order, with no fallback.
@@ -411,10 +411,11 @@ pub fn keys(doc: IniDocument, section_name: Str) -> [Str] []
 // ```
 pub fn local_keys(doc: IniDocument, section_name: Str) -> [Str] []
     var out: [Str] = []
+    var seen: HashMap<Str, Bool> = HashMap.new()
     for s in doc.sections
         if s.name == section_name
             for e in s.entries
-                push_key_once(var out, e.key)
+                push_key_once(var out, var seen, e.key)
     out
 
 // One raw value, falling back to the default section.
@@ -648,13 +649,21 @@ pub fn rename_section(doc: IniDocument, from: Str, to: Str) -> IniDocument []
 // ```
 pub fn overlay(base: IniDocument, over: IniDocument) -> IniDocument []
     var sections = list.clone(base.sections)
+    // The first section of each name, so each of `over`'s sections
+    // finds its place without a scan.
+    var first: HashMap<Str, Int> = HashMap.new()
+    var i = 0
+    for s in sections
+        if not first.has(s.name)
+            first.set(s.name, i)
+        i = i + 1
     for s in over.sections
-        let idx = section_index_in(sections, s.name)
-        if idx < 0
-            sections = list.push(sections, s)
-        else
-            let b = section_with(sections, s.name) ?? s
-            sections[idx] = merged_section(b, s)
+        match first.get(s.name)
+            None      =>
+                first.set(s.name, list.len(sections))
+                sections = list.push(sections, s)
+            Some(idx) =>
+                sections[idx] = merged_section(sections[idx], s)
     rebuilt(base, sections)
 
 // The fault a caller would get for a key that is not there.

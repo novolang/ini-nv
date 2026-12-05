@@ -1,0 +1,162 @@
+// growth_tests.nv — reading, expanding and converting a document take
+// time in proportion to its size.
+//
+// Each kind of document is read at n, 2n, 4n and 8n items, and the time
+// of a read is the fastest of three.  A reader in proportion to the
+// document takes 8 times as long for 8n items as for n; one that
+// compares each item with every earlier one takes 64 times as long.
+// The test allows 24 times over the series, and 6 times for any one
+// doubling, since a step that first takes a string past the size the
+// allocator serves from its own pools costs more than double without
+// the reader being at fault.
+//
+//     novo test tests/growth_tests.nv
+
+use std.test
+use std.str
+use std.time
+use cfgvalue
+use inidoc
+use iniread
+use iniinterp
+use inicfg
+
+// The size of the smallest document of each kind, in items.
+fn base() -> Int
+    4000
+
+// A document of `n` items of one kind.
+fn document(kind: Str, n: Int) -> Str
+    let b = str.builder_new()
+    if kind == "keys" or kind == "references" or kind == "continuation lines" or kind == "repeated keys"
+        str.builder_append(b, "[s]\nroot = /srv\n")
+    if kind == "continuation lines"
+        str.builder_append(b, "long = start\n")
+    if kind == "fallback keys"
+        str.builder_append(b, "[DEFAULT]\nd0 = 0\nd1 = 1\n")
+    for i in 0..n
+        if kind == "sections"
+            str.builder_append(b, "[s${i}]\nk = ${i}\n")
+        else if kind == "keys"
+            str.builder_append(b, "k${i} = ${i}\n")
+        else if kind == "repeated keys"
+            str.builder_append(b, "k${i % 50} = %(root)s/${i}\n")
+        else if kind == "continuation lines"
+            str.builder_append(b, "  line ${i}\n")
+        else if kind == "reopened sections"
+            str.builder_append(b, "[a]\nk${i} = ${i}\n[b]\nk${i} = ${i}\n")
+        else if kind == "references"
+            str.builder_append(b, "k${i} = %(root)s/%(root)s/${i}\n")
+        else if kind == "fallback keys"
+            str.builder_append(b, "[s${i}]\nk = %(d0)s\n")
+    let out = str.builder_to_str(b)
+    str.builder_drop(b)
+    out
+
+// The dialect each kind is read with.
+fn dialect(kind: Str) -> IniOptions
+    var o = iniread.defaults()
+    if kind == "reopened sections"
+        o.duplicate_sections = IniDupLastWins
+    if kind == "repeated keys"
+        o.duplicate_keys = IniDupKeepAll
+    o
+
+// Whether the document reads and, by `how`, expands or converts.
+fn reads(how: Str, kind: Str, text: Str) -> Bool
+    let parsed = iniread.parse(text, dialect(kind))
+    if how == "read"
+        let ok = match parsed
+            Ok(_)  => true
+            Err(_) => false
+        return ok
+    match parsed
+        Err(_) => false
+        Ok(d)  =>
+            if how == "expanded"
+                let expanded = match iniinterp.expand_document(d, IniInterpBasic)
+                    Ok(_)  => list.len(iniinterp.check(d, IniInterpBasic)) == 0
+                    Err(_) => false
+                return expanded
+            if how == "listed"
+                return list.len(inidoc.keys(d, "s")) > 0 or list.len(inidoc.section_names(d)) > 0
+            if how == "overlaid"
+                return list.len(inidoc.section_names(inidoc.overlay(d, d))) > 0
+            let converted = match inicfg.to_config(d, IniInterpBasic, IniDefaultsFlattened)
+                Ok(v)  => cfgvalue.is_table(v)
+                Err(_) => false
+            converted
+
+// The fastest of three reads of `text`, in microseconds, and whether
+// each read succeeded.
+fn timed(how: Str, kind: Str, text: Str) -> (Int, Bool) [time]
+    var best = 0 - 1
+    var ok = true
+    for _ in 0..3
+        let t0 = time.ticks_us()
+        if not reads(how, kind, text)
+            ok = false
+        let took = time.ticks_us() - t0
+        if best < 0 or took < best
+            best = took
+    (best, ok)
+
+// The times of reading `kind` at n, 2n, 4n and 8n items.
+fn series(how: Str, kind: Str, n: Int) -> [Int] [io, time]
+    var times: [Int] = []
+    var size = n
+    for _ in 0..4
+        let (t, ok) = timed(how, kind, document(kind, size))
+        test.assert(ok)
+        // A clock tick of one microsecond is the floor of a measurement.
+        list.push(times, (if t < 1 then 1 else t))
+        size = size * 2
+    times
+
+// Whether a series keeps to the bounds above.
+fn within(kind: Str, times: [Int]) -> Bool [io]
+    for i in 1..4
+        if times[i] > times[i - 1] * 6
+            println("  ${kind}: ${times[i - 1]} us then ${times[i]} us")
+            return false
+    if times[3] > times[0] * 24
+        println("  ${kind}: ${times[0]} us for n items, ${times[3]} us for 8n")
+        return false
+    true
+
+// Read `kind` at four sizes and hold the times to the bounds above.
+// The smallest size is doubled until its read takes 10 ms, so the
+// clock's resolution and the cost of starting a read are small beside
+// it.  A series that a burst of other work on the machine pushed past
+// the bounds is measured again, up to three times in all; a reader
+// that is not in proportion to the document fails every one.
+fn check_growth(how: Str, kind: Str) [io, time]
+    test.case("${kind}, read ${how}")
+    var n = base()
+    for _ in 0..4
+        let (t, _) = timed(how, kind, document(kind, n))
+        if t >= 10000
+            break
+        n = n * 2
+    var kept = false
+    for _ in 0..3
+        if within(kind, series(how, kind, n))
+            kept = true
+            break
+    test.assert(kept)
+
+@test
+fn test_a_read_takes_time_in_proportion_to_the_document() [io, time]
+    for kind in ["sections", "keys", "repeated keys", "continuation lines", "reopened sections",
+                 "references", "fallback keys"]
+        check_growth("read", kind)
+
+@test
+fn test_expanding_and_converting_take_time_in_proportion_to_the_document() [io, time]
+    for kind in ["keys", "repeated keys", "references", "fallback keys"]
+        check_growth("expanded", kind)
+    for kind in ["sections", "keys", "repeated keys", "references", "fallback keys"]
+        check_growth("converted", kind)
+    for kind in ["sections", "keys", "repeated keys"]
+        check_growth("listed", kind)
+        check_growth("overlaid", kind)
