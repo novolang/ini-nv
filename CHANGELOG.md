@@ -6,6 +6,8 @@ consumer deciding whether to upgrade can read.
 
 ## 0.2.0 — 2026-12-05
 
+The manifest says `host_only = true`: the package allocates lists and strings on every call, so a project at the embedded tier that holds it is refused with one error (E4011) in place of the findings of the tier check on each function.  Nothing in the code changes.
+
 Reading, expanding and converting take time in proportion to the
 document, and each is bounded.  The minor version is for the new
 fault kinds, which an exhaustive `match` on `IniFaultKind` has to name,
